@@ -65,3 +65,9 @@ validate-traces n="200" seed="1" *args:
 
 bench *base:
     bench/run.sh {{base}}
+
+work:
+    tests/work.sh
+
+scale-work *args:
+    python3 tools/scale_work.py {{args}}

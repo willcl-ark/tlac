@@ -170,4 +170,41 @@ for fn, key in [("gl1.json", "burst"), ("gl2.json", "cycle"), ("gl3.json", "macr
     assert d["budget_exceeded"] is True and d["graph"][key]["exceeded"] is True, (fn, d)
 PY
 
-echo "ALL WORK STAGE 1+2 TESTS PASSED"
+set +e
+python3 "$R/tools/scale_work.py" "$D/specs" m_work --base-cfg m_work \
+  --sweep "MaxMempool=2,3,4,5;MaxOrphans=2,3,4,5" \
+  --max "PoolSize,StepWork" \
+  --burst "StepWork:3" \
+  --cycle "StepWork" \
+  --macro "StepWork:RecvValidTx,RecvOrphan,RecvInvalidTx,RecvDupProbe" \
+  --weights "macro:StepWork=0.05" --extrapolate 100 --budget-ms 600 \
+  --fail-on-budget --out "$W/scale.json" > /dev/null
+SRC1=$?
+python3 "$R/tools/scale_work.py" "$D/specs" m_work --base-cfg m_work \
+  --sweep "MaxMempool=2,3,4,5;MaxOrphans=2,3,4,5" \
+  --max "StepWork" \
+  --weights "action:StepWork=0.05" --extrapolate 100 --budget-ms 600 \
+  --fail-on-superlinear --fail-on-budget --out "$W/scale_ok.json" > /dev/null
+SRC2=$?
+set -e
+
+[ "$SRC1" = 12 ] || { echo "FAIL scale fail-on-budget rc=$SRC1"; exit 1; }
+[ "$SRC2" = 0 ] || { echo "FAIL scale linear ok rc=$SRC2"; exit 1; }
+
+python3 - "$W" << 'PY'
+import json, os, sys
+W = sys.argv[1]
+s1 = json.load(open(os.path.join(W, "scale.json")))
+assert s1["metrics"]["action:StepWork"]["class"] == "O(N)"
+assert s1["metrics"]["macro:StepWork"]["class"] == "O(N^2)"
+assert s1["metrics"]["macro:StepWork"]["superlinear"] is True
+assert abs(s1["metrics"]["macro:StepWork"]["extrapolated"] - 15350.0) < 1e-3
+assert s1["envelope"]["exceeds_budget"] is True
+assert abs(s1["envelope"]["predicted_ms"] - 767.5) < 1e-2
+
+s2 = json.load(open(os.path.join(W, "scale_ok.json")))
+assert s2["metrics"]["action:StepWork"]["class"] == "O(N)"
+assert s2["envelope"]["exceeds_budget"] is False
+PY
+
+echo "ALL WORK STAGE 1+2+3 TESTS PASSED"
