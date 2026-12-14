@@ -15,6 +15,7 @@ check:
     set -euo pipefail
     export TLAC_CACHE_MAX_BIN="${TLAC_CACHE_MAX_BIN:-4096}"
     {{just_executable()}} -f {{justfile()}} test
+    {{just_executable()}} -f {{justfile()}} work
     {{just_executable()}} -f {{justfile()}} assert-lazy
     {{just_executable()}} -f {{justfile()}} build-cache
     {{just_executable()}} -f {{justfile()}} order-oracle

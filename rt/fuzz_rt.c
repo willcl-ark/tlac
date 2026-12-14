@@ -9,8 +9,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef __linux__
+#include <linux/perf_event.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #endif
 #include <sys/wait.h>
 #include <unistd.h>
@@ -52,6 +55,8 @@ static tlac_fuzz_err init_err;
 
 static __thread int thr_ready;
 static __thread V *cur_slots;
+static __thread V *prev_slots;
+static __thread int has_prev;
 static __thread V *next_s1;
 static __thread V *box_tmp;
 static __thread V **roots_buf;
@@ -159,11 +164,12 @@ static void ensure_thr(void) {
   int nv = tl_spec.nvars;
   int nw = tl_spec.nwords ? tl_spec.nwords : 1;
   cur_slots = calloc((size_t)(2 * ns), sizeof(V));
+  prev_slots = calloc((size_t)(2 * ns), sizeof(V));
   next_s1 = calloc((size_t)(2 * ns), sizeof(V));
   box_tmp = calloc((size_t)(nv ? nv : 1), sizeof(V));
-  roots_buf = calloc((size_t)(2 * ns), sizeof(V *));
+  roots_buf = calloc((size_t)(4 * ns), sizeof(V *));
   pack_buf = calloc((size_t)nw, sizeof(uint32_t));
-  if (!cur_slots || !next_s1 || !box_tmp || !roots_buf || !pack_buf) { perror("calloc"); abort(); }
+  if (!cur_slots || !prev_slots || !next_s1 || !box_tmp || !roots_buf || !pack_buf) { perror("calloc"); abort(); }
   thr_ready = 1;
 }
 
@@ -422,6 +428,7 @@ int tlac_fuzz_reset(uint64_t pick) {
   last_act_seq = 0;
   last_act_site = 0;
   last_act_id = -1;
+  has_prev = 0;
   last_err = (tlac_fuzz_err){TLAC_OK, -1, NULL, 0};
   size_t ix = (size_t)(pick % init_n);
   memcpy(cur_slots, init_slots + ix * (size_t)ns_stride, (size_t)ns_stride * sizeof(V));
@@ -493,6 +500,8 @@ int tlac_fuzz_select_next(size_t idx) {
     fuzz_stats_ensure();
     if (last_act_id >= 0 && last_act_id < tl_spec.nactops) f_stats[last_act_id].hits++;
   }
+  memcpy(prev_slots, cur_slots, (size_t)ns_stride * sizeof(V));
+  has_prev = 1;
   memcpy(cur_slots, succ_slots + succs[idx].slot_off, (size_t)ns_stride * sizeof(V));
   int ns = tl_spec.nslots;
   int nr = 0;
@@ -500,8 +509,11 @@ int tlac_fuzz_select_next(size_t idx) {
     if (tl_spec.typed && tl_spec.typed[i]) {
       if (cur_slots[i] == VOOT) roots_buf[nr++] = &cur_slots[ns + i];
       else if ((cur_slots[i] & VT) && cur_slots[i] != VNONE) roots_buf[nr++] = &cur_slots[i];
+      if (prev_slots[i] == VOOT) roots_buf[nr++] = &prev_slots[ns + i];
+      else if ((prev_slots[i] & VT) && prev_slots[i] != VNONE) roots_buf[nr++] = &prev_slots[i];
     } else {
       roots_buf[nr++] = &cur_slots[i];
+      roots_buf[nr++] = &prev_slots[i];
     }
   }
   if (tl_ta_top != 0) tl_release_slow(0, roots_buf, nr);
@@ -563,6 +575,89 @@ static int box_slots_to(const V *slots, tlac_v *out, int cap) {
 int tlac_fuzz_cur_vars(tlac_v *out, int cap) {
   ensure_thr();
   return box_slots_to(cur_slots, out, cap);
+}
+
+int tlac_fuzz_prev_vars(tlac_v *out, int cap) {
+  ensure_thr();
+  if (!has_prev) return 0;
+  return box_slots_to(prev_slots, out, cap);
+}
+
+int tlac_fuzz_nmax(void) { return tl_spec.nmax; }
+
+const char *tlac_fuzz_max_name(int idx) {
+  if (idx < 0 || idx >= tl_spec.nmax || !tl_spec.maxnames) return NULL;
+  return tl_spec.maxnames[idx];
+}
+
+int tlac_fuzz_eval_max(int64_t *out, int cap) {
+  ensure_thr();
+  int nm = tl_spec.nmax;
+  if (nm <= 0 || !tl_spec.maxv) return 0;
+  int64_t tmp[nm];
+  uint64_t m = TL_MARK();
+  in_guard = 1;
+  int rc = setjmp(err_jb);
+#ifdef TLAC_LAZY_FCN
+  if (rc != 0) { tl_keep_lazy = 0; tl_in_init = 0; tl_no_cache = 0; }
+#endif
+  if (rc == 0) {
+    tl_phase = PH_MAX;
+    tl_spec.maxv(cur_slots, tmp);
+    tl_phase = PH_NONE;
+  } else {
+    tl_phase = PH_NONE;
+  }
+  in_guard = 0;
+  TL_REL0(m);
+  if (rc != 0) return -1;
+  int n = cap < nm ? cap : nm;
+  if (out && n > 0) memcpy(out, tmp, (size_t)n * sizeof(int64_t));
+  return n;
+}
+
+int tlac_fuzz_namax(void) { return tl_spec.namax; }
+
+const char *tlac_fuzz_amax_name(int idx) {
+  if (idx < 0 || idx >= tl_spec.namax || !tl_spec.amaxnames) return NULL;
+  return tl_spec.amaxnames[idx];
+}
+
+static int eval_amax_pair(V *s0, V *s1, int64_t *out, int cap) {
+  int nm = tl_spec.namax;
+  if (nm <= 0 || !tl_spec.amaxv) return 0;
+  int64_t tmp[nm];
+  uint64_t m = TL_MARK();
+  in_guard = 1;
+  int rc = setjmp(err_jb);
+#ifdef TLAC_LAZY_FCN
+  if (rc != 0) { tl_keep_lazy = 0; tl_in_init = 0; tl_no_cache = 0; }
+#endif
+  if (rc == 0) {
+    tl_phase = PH_AMAX;
+    tl_spec.amaxv(s0, s1, tmp);
+    tl_phase = PH_NONE;
+  } else {
+    tl_phase = PH_NONE;
+  }
+  in_guard = 0;
+  TL_REL0(m);
+  if (rc != 0) return -1;
+  int n = cap < nm ? cap : nm;
+  if (out && n > 0) memcpy(out, tmp, (size_t)n * sizeof(int64_t));
+  return n;
+}
+
+int tlac_fuzz_eval_amax(size_t succ_idx, int64_t *out, int cap) {
+  ensure_thr();
+  if (succ_idx >= succ_n) return -1;
+  return eval_amax_pair(cur_slots, succ_slots + succs[succ_idx].slot_off, out, cap);
+}
+
+int tlac_fuzz_eval_last_amax(int64_t *out, int cap) {
+  ensure_thr();
+  if (!has_prev) return 0;
+  return eval_amax_pair(prev_slots, cur_slots, out, cap);
 }
 
 int tlac_fuzz_succ_vars(size_t succ_idx, tlac_v *out, int cap) {
@@ -1202,6 +1297,7 @@ static int bfs_replay_edge_one(const bfs_edge_t *e, const uint32_t *bfs_keys, si
   succ_n = 0;
   last_act_seq = 0;
   last_act_site = 0;
+  has_prev = 0;
   bfs_decode_state(bfs_keys + (size_t)root_id * kw, cur_slots, use_pack);
   (*behaviours)++;
 
@@ -1218,6 +1314,8 @@ static int bfs_replay_edge_one(const bfs_edge_t *e, const uint32_t *bfs_keys, si
     uint32_t nxt = path_states[p + 1];
     const char *aname = act_to_name(path_aids[p], path_sites[p]);
     if (nxt != UINT32_MAX) {
+      memcpy(prev_slots, cur_slots, (size_t)ns_stride * sizeof(V));
+      has_prev = 1;
       tl_ta_top = 0;
       cur_ta_end = 0;
       succ_ta_end = 0;
@@ -1945,4 +2043,846 @@ void tlac_fuzz_stats_report(FILE *f) {
       }
     }
   }
+}
+
+uint64_t tlac_mono_ns(void) {
+  struct timespec ts;
+#ifdef CLOCK_MONOTONIC_RAW
+  clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+#else
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+int tlac_perf_open(tlac_perf_counter *c) {
+  if (!c) return 0;
+  c->fd = -1;
+  c->has_hw = 0;
+#ifdef __linux__
+  struct perf_event_attr pe;
+  memset(&pe, 0, sizeof(pe));
+  pe.type = PERF_TYPE_HARDWARE;
+  pe.size = sizeof(pe);
+  pe.config = PERF_COUNT_HW_INSTRUCTIONS;
+  pe.disabled = 0;
+  pe.exclude_kernel = 1;
+  pe.exclude_hv = 1;
+  int fd = (int)syscall(SYS_perf_event_open, &pe, 0, -1, -1, 0);
+  if (fd >= 0) {
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    c->fd = fd;
+    c->has_hw = 1;
+    return 1;
+  }
+#endif
+  return 0;
+}
+
+uint64_t tlac_perf_read(const tlac_perf_counter *c) {
+  if (!c || !c->has_hw || c->fd < 0) return 0;
+  uint64_t val = 0;
+  ssize_t n = read(c->fd, &val, sizeof(val));
+  return n == (ssize_t)sizeof(val) ? val : 0;
+}
+
+void tlac_perf_close(tlac_perf_counter *c) {
+  if (!c) return;
+  if (c->fd >= 0) close(c->fd);
+  c->fd = -1;
+  c->has_hw = 0;
+}
+
+static const char *cost_act_name(int aid) {
+  if (aid >= 0 && aid < tl_spec.nactops && tl_spec.actopnames && tl_spec.actopnames[aid])
+    return tl_spec.actopnames[aid];
+  return "Next";
+}
+
+static int cost_sample_same(const tlac_cost_sample *a, const tlac_cost_sample *b) {
+  if (a->init_idx != b->init_idx || a->trace_len != b->trace_len) return 0;
+  if (a->trace_len == 0) return 1;
+  return memcmp(a->trace_succs, b->trace_succs, a->trace_len * sizeof(uint32_t)) == 0;
+}
+
+static int cost_sample_better(const tlac_cost_sample *a, const tlac_cost_sample *b, int by_oracle) {
+  if (by_oracle) {
+    if (a->ratio != b->ratio) return a->ratio > b->ratio;
+    if (a->work != b->work) return a->work > b->work;
+  } else {
+    if (a->work != b->work) return a->work > b->work;
+    if (a->ns != b->ns) return a->ns > b->ns;
+  }
+  if (a->trace_len != b->trace_len) return a->trace_len < b->trace_len;
+  return a->init_idx < b->init_idx;
+}
+
+static void cost_sample_insert(tlac_cost_sample **arr_p, size_t *n_p, size_t top_k,
+                               const tlac_cost_sample *cand, int by_oracle) {
+  if (top_k == 0) return;
+  if (!*arr_p) {
+    *arr_p = calloc(top_k, sizeof(tlac_cost_sample));
+    if (!*arr_p) { perror("calloc"); abort(); }
+  }
+  tlac_cost_sample *arr = *arr_p;
+  size_t n = *n_p;
+  for (size_t i = 0; i < n; i++) {
+    if (cost_sample_same(&arr[i], cand)) {
+      if (cost_sample_better(cand, &arr[i], by_oracle)) {
+        uint32_t *keep = arr[i].trace_succs;
+        arr[i] = *cand;
+        arr[i].trace_succs = keep;
+        while (i > 0 && cost_sample_better(&arr[i], &arr[i - 1], by_oracle)) {
+          tlac_cost_sample t = arr[i];
+          arr[i] = arr[i - 1];
+          arr[i - 1] = t;
+          i--;
+        }
+      }
+      return;
+    }
+  }
+  if (n == top_k && !cost_sample_better(cand, &arr[n - 1], by_oracle)) return;
+  uint32_t *tr = NULL;
+  if (cand->trace_len > 0) {
+    tr = malloc(cand->trace_len * sizeof(uint32_t));
+    if (!tr) { perror("malloc"); abort(); }
+    memcpy(tr, cand->trace_succs, cand->trace_len * sizeof(uint32_t));
+  }
+  if (n == top_k) {
+    free(arr[n - 1].trace_succs);
+    n--;
+  }
+  size_t pos = n++;
+  arr[pos] = *cand;
+  arr[pos].trace_succs = tr;
+  while (pos > 0 && cost_sample_better(&arr[pos], &arr[pos - 1], by_oracle)) {
+    tlac_cost_sample t = arr[pos];
+    arr[pos] = arr[pos - 1];
+    arr[pos - 1] = t;
+    pos--;
+  }
+  *n_p = n;
+}
+
+typedef struct {
+  const tlac_bfs_opts *user_bfs;
+  tlac_cost_opts copts;
+  tlac_bfs_reset_fn user_reset;
+  tlac_cost_step_fn user_step;
+  void *user_ctx;
+  tlac_cost_report rep;
+  size_t cur_init;
+  uint32_t *cur_trace;
+  size_t cur_trace_cap;
+  int fail_rc;
+} cost_wrap_ctx_t;
+
+static void cost_report_init(tlac_cost_report *r) {
+  memset(r, 0, sizeof(*r));
+  int na = tl_spec.nactops > 0 ? tl_spec.nactops : 1;
+  r->n_actions = na;
+  r->per_action = calloc((size_t)na, sizeof(tlac_cost_act_stat));
+  if (!r->per_action) { perror("calloc"); abort(); }
+  for (int a = 0; a < na; a++) {
+    r->per_action[a].act_name = cost_act_name(a);
+    r->per_action[a].max_model_work = INT64_MIN;
+  }
+}
+
+void tlac_cost_report_free(tlac_cost_report *r) {
+  if (!r) return;
+  free(r->per_action);
+  for (size_t i = 0; i < r->n_top_work; i++) free(r->top_work[i].trace_succs);
+  free(r->top_work);
+  for (size_t i = 0; i < r->n_top_oracle; i++) free(r->top_oracle[i].trace_succs);
+  free(r->top_oracle);
+  memset(r, 0, sizeof(*r));
+}
+
+void tlac_cost_report_print(FILE *f, const tlac_cost_report *r) {
+  if (!r) return;
+  if (!f) f = stdout;
+  fprintf(f, "Empirical cost report (%llu steps, %llu budget violations, %llu oracle mismatches):\n",
+          (unsigned long long)r->total_steps,
+          (unsigned long long)r->budget_violations,
+          (unsigned long long)r->oracle_violations);
+  for (int a = 0; a < r->n_actions; a++) {
+    const tlac_cost_act_stat *s = &r->per_action[a];
+    if (!s->count) continue;
+    fprintf(f, "  action %s: count=%llu max_work=%llu mean_work=%.2f max_ns=%llu max_lock_ns=%llu max_ratio=%.3f mismatches=%llu\n",
+            s->act_name ? s->act_name : "?",
+            (unsigned long long)s->count,
+            (unsigned long long)s->max_work,
+            (double)s->sum_work / (double)s->count,
+            (unsigned long long)s->max_ns,
+            (unsigned long long)s->max_lock_ns,
+            s->max_ratio,
+            (unsigned long long)s->oracle_mismatches);
+  }
+  for (size_t i = 0; i < r->n_top_work; i++) {
+    const tlac_cost_sample *s = &r->top_work[i];
+    fprintf(f, "  top_work[%zu]: action=%s work=%llu ns=%llu lock_ns=%llu model=%lld ratio=%.3f depth=%zu\n",
+            i + 1, s->act_name ? s->act_name : "?", (unsigned long long)s->work,
+            (unsigned long long)s->ns, (unsigned long long)s->lock_ns,
+            (long long)(s->has_model_work ? s->model_work : 0), s->ratio, s->trace_len);
+  }
+  for (size_t i = 0; i < r->n_top_oracle; i++) {
+    const tlac_cost_sample *s = &r->top_oracle[i];
+    fprintf(f, "  top_oracle[%zu]: action=%s work=%llu model=%lld ratio=%.3f depth=%zu\n",
+            i + 1, s->act_name ? s->act_name : "?", (unsigned long long)s->work,
+            (long long)(s->has_model_work ? s->model_work : 0), s->ratio, s->trace_len);
+  }
+}
+
+static int cost_wrap_reset(void *ctx, size_t init_idx) {
+  cost_wrap_ctx_t *w = (cost_wrap_ctx_t *)ctx;
+  w->cur_init = init_idx;
+  return w->user_reset ? w->user_reset(w->user_ctx, init_idx) : TLAC_BFS_CB_OK;
+}
+
+static int cost_wrap_step(void *ctx, const char *act_name, size_t step_idx, size_t succ_idx) {
+  cost_wrap_ctx_t *w = (cost_wrap_ctx_t *)ctx;
+  if (step_idx > w->cur_trace_cap) {
+    size_t nc = w->cur_trace_cap ? w->cur_trace_cap * 2 : 32;
+    while (nc < step_idx) nc *= 2;
+    w->cur_trace = realloc(w->cur_trace, nc * sizeof(uint32_t));
+    if (!w->cur_trace) { perror("realloc"); abort(); }
+    w->cur_trace_cap = nc;
+  }
+  w->cur_trace[step_idx - 1] = (uint32_t)succ_idx;
+
+  int64_t mw = 0;
+  int has_mw = 0;
+  int nm = tl_spec.namax;
+  if (nm > 0 && w->copts.amax_idx >= 0 && w->copts.amax_idx < nm) {
+    int64_t vals[nm];
+    int got = tlac_fuzz_eval_last_amax(vals, nm);
+    if (got < 0) return TLAC_ERR_RUNTIME;
+    if (got > w->copts.amax_idx) {
+      mw = vals[w->copts.amax_idx];
+      has_mw = 1;
+    }
+  }
+
+  tlac_step_cost sc;
+  memset(&sc, 0, sizeof(sc));
+  uint64_t t0 = tlac_mono_ns();
+  int cb_rc = w->user_step ? w->user_step(w->user_ctx, act_name, step_idx, succ_idx, mw, has_mw, &sc) : TLAC_BFS_CB_OK;
+  uint64_t dt = tlac_mono_ns() - t0;
+  if (sc.ns == 0) sc.ns = dt;
+  if (cb_rc != TLAC_BFS_CB_OK) return cb_rc;
+
+  int a = (last_act_id >= 0 && last_act_id < w->rep.n_actions) ? last_act_id : 0;
+  double denom = (has_mw && mw > 0) ? (double)mw : 1.0;
+  double ratio = has_mw ? (double)sc.work / denom : 0.0;
+
+  w->rep.total_steps++;
+  tlac_cost_act_stat *as = &w->rep.per_action[a];
+  as->count++;
+  as->sum_work += sc.work;
+  if (sc.work > as->max_work) as->max_work = sc.work;
+  if (sc.ns > as->max_ns) as->max_ns = sc.ns;
+  if (sc.lock_ns > as->max_lock_ns) as->max_lock_ns = sc.lock_ns;
+  if (has_mw && mw > as->max_model_work) as->max_model_work = mw;
+  if (has_mw && ratio > as->max_ratio) as->max_ratio = ratio;
+
+  tlac_cost_sample cand;
+  cand.act_name = as->act_name;
+  cand.act_id = a;
+  cand.work = sc.work;
+  cand.ns = sc.ns;
+  cand.lock_ns = sc.lock_ns;
+  cand.model_work = mw;
+  cand.has_model_work = has_mw;
+  cand.ratio = ratio;
+  cand.init_idx = w->cur_init;
+  cand.trace_len = step_idx;
+  cand.trace_succs = w->cur_trace;
+
+  size_t top_k = w->copts.top_k ? w->copts.top_k : 5;
+  cost_sample_insert(&w->rep.top_work, &w->rep.n_top_work, top_k, &cand, 0);
+
+  int omis = 0;
+  if (has_mw && w->copts.oracle_max_ratio > 0.0) {
+    double allowed = w->copts.oracle_max_ratio * (double)(mw > 0 ? mw : 0) + (double)w->copts.oracle_slack;
+    if ((double)sc.work > allowed) {
+      omis = 1;
+      as->oracle_mismatches++;
+      w->rep.oracle_violations++;
+      cost_sample_insert(&w->rep.top_oracle, &w->rep.n_top_oracle, top_k, &cand, 1);
+    }
+  }
+
+  int bviol = (w->copts.budget_work && sc.work > w->copts.budget_work) ||
+              (w->copts.budget_ns && sc.ns > w->copts.budget_ns) ||
+              (w->copts.budget_lock_ns && sc.lock_ns > w->copts.budget_lock_ns);
+  if (bviol) w->rep.budget_violations++;
+
+  if (omis && w->copts.fail_on_oracle) {
+    w->fail_rc = TLAC_ERR_COST_ORACLE;
+    return TLAC_BFS_CB_STOP;
+  }
+  if (bviol && w->copts.fail_on_budget) {
+    w->fail_rc = TLAC_ERR_BUDGET;
+    return TLAC_BFS_CB_STOP;
+  }
+  return TLAC_BFS_CB_OK;
+}
+
+typedef struct {
+  int32_t act_id;
+  int32_t has_model_work;
+  uint64_t work, ns, lock_ns;
+  int64_t model_work;
+  double ratio;
+  uint64_t init_idx, trace_len;
+} cost_ser_sample_t;
+
+typedef struct {
+  uint64_t count, sum_work, max_work, max_ns, max_lock_ns, oracle_mismatches;
+  int64_t max_model_work;
+  double max_ratio;
+} cost_ser_act_t;
+
+typedef struct {
+  int32_t n_actions, fail_rc;
+  uint64_t n_top_work, n_top_oracle, total_steps, budget_violations, oracle_violations, user_len;
+} cost_ser_hdr_t;
+
+static void cbuf_put(uint8_t **buf, size_t *len, size_t *cap, const void *src, size_t n) {
+  if (!n) return;
+  if (*len + n > *cap) {
+    size_t nc = *cap ? *cap * 2 : 1024;
+    while (nc < *len + n) nc *= 2;
+    *buf = realloc(*buf, nc);
+    if (!*buf) { perror("realloc"); abort(); }
+    *cap = nc;
+  }
+  memcpy(*buf + *len, src, n);
+  *len += n;
+}
+
+static size_t cost_wrap_save(void *ctx, void **out_buf) {
+  cost_wrap_ctx_t *w = (cost_wrap_ctx_t *)ctx;
+  void *ubuf = NULL;
+  size_t ulen = (w->user_bfs && w->user_bfs->save) ? w->user_bfs->save(w->user_ctx, &ubuf) : 0;
+  uint8_t *buf = NULL;
+  size_t len = 0, cap = 0;
+  cost_ser_hdr_t hdr = {
+    w->rep.n_actions, w->fail_rc, (uint64_t)w->rep.n_top_work, (uint64_t)w->rep.n_top_oracle,
+    w->rep.total_steps, w->rep.budget_violations, w->rep.oracle_violations, (uint64_t)ulen
+  };
+  cbuf_put(&buf, &len, &cap, &hdr, sizeof(hdr));
+  for (int a = 0; a < w->rep.n_actions; a++) {
+    const tlac_cost_act_stat *s = &w->rep.per_action[a];
+    cost_ser_act_t sa = {s->count, s->sum_work, s->max_work, s->max_ns, s->max_lock_ns, s->oracle_mismatches, s->max_model_work, s->max_ratio};
+    cbuf_put(&buf, &len, &cap, &sa, sizeof(sa));
+  }
+  for (size_t i = 0; i < w->rep.n_top_work; i++) {
+    const tlac_cost_sample *s = &w->rep.top_work[i];
+    cost_ser_sample_t ss = {s->act_id, s->has_model_work, s->work, s->ns, s->lock_ns, s->model_work, s->ratio, (uint64_t)s->init_idx, (uint64_t)s->trace_len};
+    cbuf_put(&buf, &len, &cap, &ss, sizeof(ss));
+    cbuf_put(&buf, &len, &cap, s->trace_succs, s->trace_len * sizeof(uint32_t));
+  }
+  for (size_t i = 0; i < w->rep.n_top_oracle; i++) {
+    const tlac_cost_sample *s = &w->rep.top_oracle[i];
+    cost_ser_sample_t ss = {s->act_id, s->has_model_work, s->work, s->ns, s->lock_ns, s->model_work, s->ratio, (uint64_t)s->init_idx, (uint64_t)s->trace_len};
+    cbuf_put(&buf, &len, &cap, &ss, sizeof(ss));
+    cbuf_put(&buf, &len, &cap, s->trace_succs, s->trace_len * sizeof(uint32_t));
+  }
+  if (ulen && ubuf) cbuf_put(&buf, &len, &cap, ubuf, ulen);
+  free(ubuf);
+  *out_buf = buf;
+  return len;
+}
+
+static int cost_wrap_merge(void *ctx, const void *buf, size_t len) {
+  cost_wrap_ctx_t *w = (cost_wrap_ctx_t *)ctx;
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t off = 0;
+  if (len < sizeof(cost_ser_hdr_t)) return -1;
+  cost_ser_hdr_t hdr;
+  memcpy(&hdr, p + off, sizeof(hdr)); off += sizeof(hdr);
+  if (hdr.n_actions != w->rep.n_actions) return -1;
+  if (w->fail_rc == TLAC_OK && hdr.fail_rc != TLAC_OK) w->fail_rc = hdr.fail_rc;
+  w->rep.total_steps += hdr.total_steps;
+  w->rep.budget_violations += hdr.budget_violations;
+  w->rep.oracle_violations += hdr.oracle_violations;
+  if (off + (size_t)hdr.n_actions * sizeof(cost_ser_act_t) > len) return -1;
+  for (int a = 0; a < hdr.n_actions; a++) {
+    cost_ser_act_t sa;
+    memcpy(&sa, p + off, sizeof(sa)); off += sizeof(sa);
+    tlac_cost_act_stat *d = &w->rep.per_action[a];
+    d->count += sa.count;
+    d->sum_work += sa.sum_work;
+    if (sa.max_work > d->max_work) d->max_work = sa.max_work;
+    if (sa.max_ns > d->max_ns) d->max_ns = sa.max_ns;
+    if (sa.max_lock_ns > d->max_lock_ns) d->max_lock_ns = sa.max_lock_ns;
+    if (sa.max_model_work > d->max_model_work) d->max_model_work = sa.max_model_work;
+    if (sa.max_ratio > d->max_ratio) d->max_ratio = sa.max_ratio;
+    d->oracle_mismatches += sa.oracle_mismatches;
+  }
+  size_t top_k = w->copts.top_k ? w->copts.top_k : 5;
+  for (int pass = 0; pass < 2; pass++) {
+    uint64_t cnt = pass == 0 ? hdr.n_top_work : hdr.n_top_oracle;
+    for (uint64_t i = 0; i < cnt; i++) {
+      if (off + sizeof(cost_ser_sample_t) > len) return -1;
+      cost_ser_sample_t ss;
+      memcpy(&ss, p + off, sizeof(ss)); off += sizeof(ss);
+      size_t tb = (size_t)ss.trace_len * sizeof(uint32_t);
+      if (off + tb > len) return -1;
+      tlac_cost_sample c;
+      c.act_id = ss.act_id;
+      c.act_name = cost_act_name(ss.act_id);
+      c.work = ss.work;
+      c.ns = ss.ns;
+      c.lock_ns = ss.lock_ns;
+      c.model_work = ss.model_work;
+      c.has_model_work = ss.has_model_work;
+      c.ratio = ss.ratio;
+      c.init_idx = (size_t)ss.init_idx;
+      c.trace_len = (size_t)ss.trace_len;
+      c.trace_succs = tb ? (uint32_t *)(p + off) : NULL;
+      off += tb;
+      if (pass == 0) cost_sample_insert(&w->rep.top_work, &w->rep.n_top_work, top_k, &c, 0);
+      else cost_sample_insert(&w->rep.top_oracle, &w->rep.n_top_oracle, top_k, &c, 1);
+    }
+  }
+  if (off + (size_t)hdr.user_len != len) return -1;
+  if (hdr.user_len && w->user_bfs && w->user_bfs->merge) {
+    return w->user_bfs->merge(w->user_ctx, p + off, (size_t)hdr.user_len);
+  }
+  return 0;
+}
+
+int tlac_bfs_replay_cost(const tlac_bfs_opts *bfs_opts, const tlac_cost_opts *cost_opts,
+                         tlac_bfs_reset_fn on_reset, tlac_cost_step_fn on_step,
+                         void *ctx, tlac_bfs_stats *stats, tlac_cost_report *report) {
+  if (!model_ready) {
+    int irc = tlac_fuzz_init_model();
+    if (irc != TLAC_OK) return irc;
+  } else {
+    ensure_thr();
+  }
+  cost_wrap_ctx_t w;
+  memset(&w, 0, sizeof(w));
+  w.user_bfs = bfs_opts;
+  if (cost_opts) w.copts = *cost_opts;
+  if (w.copts.top_k == 0) w.copts.top_k = 5;
+  w.user_reset = on_reset;
+  w.user_step = on_step;
+  w.user_ctx = ctx;
+  w.fail_rc = TLAC_OK;
+  cost_report_init(&w.rep);
+
+  tlac_bfs_opts bo = {0, 0, 0, TLAC_BFS_MIN_EDGE_COVER, NULL, NULL};
+  if (bfs_opts) bo = *bfs_opts;
+  if (bfs_opts && bfs_opts->save && bfs_opts->merge) {
+    bo.save = cost_wrap_save;
+    bo.merge = cost_wrap_merge;
+  } else {
+    bo.save = NULL;
+    bo.merge = NULL;
+  }
+  int rc = tlac_bfs_replay(&bo, cost_wrap_reset, cost_wrap_step, &w, stats);
+  free(w.cur_trace);
+  if (rc == TLAC_BFS_CB_STOP && w.fail_rc != TLAC_OK) rc = w.fail_rc;
+  else if (rc == TLAC_OK && w.fail_rc != TLAC_OK) rc = w.fail_rc;
+  if (report) *report = w.rep;
+  else tlac_cost_report_free(&w.rep);
+  return rc;
+}
+
+int tlac_cost_replay_sample(const tlac_cost_sample *sample, tlac_bfs_reset_fn on_reset,
+                            tlac_bfs_step_fn on_step, void *ctx) {
+  if (!sample) return TLAC_ERR_RANGE;
+  int rc = tlac_fuzz_reset(sample->init_idx);
+  if (rc != TLAC_OK) return rc;
+  if (on_reset) {
+    int cb = on_reset(ctx, sample->init_idx);
+    if (cb != TLAC_BFS_CB_OK) return cb == TLAC_BFS_CB_SKIP ? TLAC_OK : cb;
+  }
+  for (size_t i = 0; i < sample->trace_len; i++) {
+    rc = tlac_fuzz_enumerate_next();
+    if (rc != TLAC_OK) return rc;
+    uint32_t si = sample->trace_succs[i];
+    if (si >= succ_n) return TLAC_ERR_RANGE;
+    const char *an = tlac_fuzz_succ_act_name(si);
+    rc = tlac_fuzz_select_next(si);
+    if (rc != TLAC_OK) return rc;
+    if (on_step) {
+      int cb = on_step(ctx, an, i + 1, si);
+      if (cb != TLAC_BFS_CB_OK) return cb == TLAC_BFS_CB_SKIP ? TLAC_OK : cb;
+    }
+  }
+  return TLAC_OK;
+}
+
+enum { JT_NULL, JT_BOOL, JT_NUM, JT_STR, JT_ARR, JT_OBJ };
+
+typedef struct jval jval_t;
+struct jval {
+  int type;
+  const char *raw_s;
+  const char *raw_e;
+  char *str;
+  double num;
+  int bval;
+  char **keys;
+  jval_t **items;
+  size_t len;
+};
+
+static void jval_free(jval_t *v) {
+  if (!v) return;
+  free(v->str);
+  for (size_t i = 0; i < v->len; i++) {
+    if (v->keys) free(v->keys[i]);
+    jval_free(v->items[i]);
+  }
+  free(v->keys);
+  free(v->items);
+  free(v);
+}
+
+static void jskip_ws(const char **p) {
+  while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r') (*p)++;
+}
+
+static char *jparse_str_raw(const char **p) {
+  if (**p != '"') return NULL;
+  (*p)++;
+  size_t cap = 32, len = 0;
+  char *out = malloc(cap);
+  if (!out) { perror("malloc"); abort(); }
+  while (**p && **p != '"') {
+    char c = *(*p)++;
+    if (c == '\\') {
+      char e = *(*p)++;
+      if (!e) { free(out); return NULL; }
+      if (e == 'n') c = '\n';
+      else if (e == 't') c = '\t';
+      else if (e == 'r') c = '\r';
+      else if (e == 'b') c = '\b';
+      else if (e == 'f') c = '\f';
+      else if (e == 'u') {
+        unsigned hex = 0;
+        for (int k = 0; k < 4; k++) {
+          char h = *(*p)++;
+          if (!h) { free(out); return NULL; }
+          hex <<= 4;
+          if (h >= '0' && h <= '9') hex |= (unsigned)(h - '0');
+          else if (h >= 'a' && h <= 'f') hex |= (unsigned)(h - 'a' + 10);
+          else if (h >= 'A' && h <= 'F') hex |= (unsigned)(h - 'A' + 10);
+          else { free(out); return NULL; }
+        }
+        c = (char)(hex & 0x7fu);
+      } else c = e;
+    }
+    if (len + 2 > cap) { cap *= 2; out = realloc(out, cap); if (!out) { perror("realloc"); abort(); } }
+    out[len++] = c;
+  }
+  if (**p != '"') { free(out); return NULL; }
+  (*p)++;
+  out[len] = '\0';
+  return out;
+}
+
+static jval_t *jparse(const char **p) {
+  jskip_ws(p);
+  const char *rs = *p;
+  if (!*rs) return NULL;
+  jval_t *v = calloc(1, sizeof(jval_t));
+  if (!v) { perror("calloc"); abort(); }
+  v->raw_s = rs;
+  if (*rs == '"') {
+    v->type = JT_STR;
+    v->str = jparse_str_raw(p);
+    if (!v->str) { jval_free(v); return NULL; }
+    v->raw_e = *p;
+    return v;
+  }
+  if (*rs == '[') {
+    v->type = JT_ARR;
+    (*p)++;
+    jskip_ws(p);
+    size_t cap = 0;
+    if (**p != ']') {
+      for (;;) {
+        jval_t *it = jparse(p);
+        if (!it) { jval_free(v); return NULL; }
+        if (v->len == cap) {
+          cap = cap ? cap * 2 : 8;
+          v->items = realloc(v->items, cap * sizeof(jval_t *));
+          if (!v->items) { perror("realloc"); abort(); }
+        }
+        v->items[v->len++] = it;
+        jskip_ws(p);
+        if (**p == ',') { (*p)++; continue; }
+        if (**p == ']') break;
+        jval_free(v);
+        return NULL;
+      }
+    }
+    (*p)++;
+    v->raw_e = *p;
+    return v;
+  }
+  if (*rs == '{') {
+    v->type = JT_OBJ;
+    (*p)++;
+    jskip_ws(p);
+    size_t cap = 0;
+    if (**p != '}') {
+      for (;;) {
+        jskip_ws(p);
+        char *k = jparse_str_raw(p);
+        if (!k) { jval_free(v); return NULL; }
+        jskip_ws(p);
+        if (**p != ':') { free(k); jval_free(v); return NULL; }
+        (*p)++;
+        jval_t *it = jparse(p);
+        if (!it) { free(k); jval_free(v); return NULL; }
+        if (v->len == cap) {
+          cap = cap ? cap * 2 : 8;
+          v->keys = realloc(v->keys, cap * sizeof(char *));
+          v->items = realloc(v->items, cap * sizeof(jval_t *));
+          if (!v->keys || !v->items) { perror("realloc"); abort(); }
+        }
+        v->keys[v->len] = k;
+        v->items[v->len] = it;
+        v->len++;
+        jskip_ws(p);
+        if (**p == ',') { (*p)++; continue; }
+        if (**p == '}') break;
+        jval_free(v);
+        return NULL;
+      }
+    }
+    (*p)++;
+    v->raw_e = *p;
+    return v;
+  }
+  if (strncmp(rs, "true", 4) == 0) { v->type = JT_BOOL; v->bval = 1; *p += 4; v->raw_e = *p; return v; }
+  if (strncmp(rs, "false", 5) == 0) { v->type = JT_BOOL; v->bval = 0; *p += 5; v->raw_e = *p; return v; }
+  if (strncmp(rs, "null", 4) == 0) { v->type = JT_NULL; *p += 4; v->raw_e = *p; return v; }
+  char *ep = NULL;
+  v->num = strtod(rs, &ep);
+  if (ep == rs) { jval_free(v); return NULL; }
+  v->type = JT_NUM;
+  *p = ep;
+  v->raw_e = *p;
+  return v;
+}
+
+static const jval_t *jobj_get(const jval_t *obj, const char *key) {
+  if (!obj || obj->type != JT_OBJ) return NULL;
+  for (size_t i = 0; i < obj->len; i++) if (strcmp(obj->keys[i], key) == 0) return obj->items[i];
+  return NULL;
+}
+
+static char *jnorm_slice(const jval_t *v) {
+  size_t rlen = (size_t)(v->raw_e - v->raw_s);
+  char *out = malloc(rlen + 1);
+  if (!out) { perror("malloc"); abort(); }
+  size_t w = 0;
+  int instr = 0, esc = 0;
+  for (size_t i = 0; i < rlen; i++) {
+    char c = v->raw_s[i];
+    if (instr) {
+      out[w++] = c;
+      if (esc) esc = 0;
+      else if (c == '\\') esc = 1;
+      else if (c == '"') instr = 0;
+    } else {
+      if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+      if (c == '"') instr = 1;
+      out[w++] = c;
+    }
+  }
+  out[w] = '\0';
+  return out;
+}
+
+static int jmatch_vars(const V *bvals, const jval_t *jvars) {
+  if (!jvars || jvars->type != JT_OBJ) return 0;
+  int nv = tl_spec.nvars;
+  for (int i = 0; i < nv; i++) {
+    const jval_t *jv = jobj_get(jvars, tl_spec.varnames[i]);
+    if (!jv) return 0;
+    char *want = jnorm_slice(jv);
+    char *got = NULL;
+    size_t glen = 0;
+    FILE *mf = open_memstream(&got, &glen);
+    if (!mf) { free(want); return 0; }
+    tl_print_json(mf, bvals[i]);
+    fclose(mf);
+    int eq = got && strcmp(want, got) == 0;
+    free(want);
+    free(got);
+    if (!eq) return 0;
+  }
+  return 1;
+}
+
+static const jval_t *jselect_trace(const jval_t *root, const char *sel) {
+  const jval_t *g = jobj_get(root, "graph");
+  if (!sel || !*sel) {
+    const jval_t *t;
+    if (g && (t = jobj_get(jobj_get(g, "macro"), "trace")) && t->type == JT_ARR && t->len > 0) return t;
+    if (g && (t = jobj_get(jobj_get(g, "burst"), "trace")) && t->type == JT_ARR && t->len > 0) return t;
+    if (g && (t = jobj_get(jobj_get(g, "cycle"), "trace")) && t->type == JT_ARR && t->len > 0) return t;
+    const jval_t *am = jobj_get(root, "action_max");
+    if (am && am->type == JT_ARR) {
+      for (size_t i = 0; i < am->len; i++) {
+        const jval_t *tk = jobj_get(am->items[i], "top_k");
+        if (tk && tk->type == JT_ARR && tk->len > 0) {
+          t = jobj_get(tk->items[0], "trace");
+          if (t && t->type == JT_ARR && t->len > 0) return t;
+        }
+      }
+    }
+    const jval_t *sm = jobj_get(root, "state_max");
+    if (sm && sm->type == JT_ARR) {
+      for (size_t i = 0; i < sm->len; i++) {
+        t = jobj_get(sm->items[i], "trace");
+        if (t && t->type == JT_ARR && t->len > 0) return t;
+      }
+    }
+    return NULL;
+  }
+  if (strcmp(sel, "burst") == 0 || strcmp(sel, "cycle") == 0 || strcmp(sel, "macro") == 0) {
+    return g ? jobj_get(jobj_get(g, sel), "trace") : NULL;
+  }
+  if (strncmp(sel, "state:", 6) == 0) {
+    const char *nm = sel + 6;
+    const jval_t *sm = jobj_get(root, "state_max");
+    if (sm && sm->type == JT_ARR) {
+      for (size_t i = 0; i < sm->len; i++) {
+        const jval_t *jn = jobj_get(sm->items[i], "name");
+        if (jn && jn->type == JT_STR && strcmp(jn->str, nm) == 0) return jobj_get(sm->items[i], "trace");
+      }
+    }
+    return NULL;
+  }
+  if (strncmp(sel, "action:", 7) == 0) {
+    const char *spec = sel + 7;
+    const char *at = strchr(spec, '@');
+    const char *hash = strchr(spec, '#');
+    const jval_t *am = jobj_get(root, "action_max");
+    if (!am || am->type != JT_ARR) return NULL;
+    size_t nlen = at ? (size_t)(at - spec) : hash ? (size_t)(hash - spec) : strlen(spec);
+    for (size_t i = 0; i < am->len; i++) {
+      const jval_t *jn = jobj_get(am->items[i], "name");
+      if (!jn || jn->type != JT_STR || strlen(jn->str) != nlen || strncmp(jn->str, spec, nlen) != 0) continue;
+      if (at) {
+        const char *an = at + 1;
+        const jval_t *pa = jobj_get(am->items[i], "per_action");
+        if (!pa || pa->type != JT_ARR) return NULL;
+        for (size_t j = 0; j < pa->len; j++) {
+          const jval_t *ja = jobj_get(pa->items[j], "action");
+          if (ja && ja->type == JT_STR && strcmp(ja->str, an) == 0) return jobj_get(pa->items[j], "trace");
+        }
+        return NULL;
+      }
+      int rank = hash ? atoi(hash + 1) : 1;
+      if (rank < 1) return NULL;
+      const jval_t *tk = jobj_get(am->items[i], "top_k");
+      if (!tk || tk->type != JT_ARR || (size_t)(rank - 1) >= tk->len) return NULL;
+      return jobj_get(tk->items[rank - 1], "trace");
+    }
+    return NULL;
+  }
+  return NULL;
+}
+
+int tlac_replay_trace_json(const char *json_path, const char *selector,
+                           tlac_bfs_reset_fn on_reset, tlac_bfs_step_fn on_step,
+                           void *ctx, tlac_trace_replay_stats *stats) {
+  tlac_trace_replay_stats st;
+  memset(&st, 0, sizeof(st));
+  st.status = TLAC_OK;
+  if (!json_path) { st.status = TLAC_ERR_TRACE; if (stats) *stats = st; return st.status; }
+  if (!model_ready) {
+    int irc = tlac_fuzz_init_model();
+    if (irc != TLAC_OK) { st.status = irc; if (stats) *stats = st; return irc; }
+  } else {
+    ensure_thr();
+  }
+  FILE *f = fopen(json_path, "rb");
+  if (!f) { st.status = TLAC_ERR_TRACE; if (stats) *stats = st; return st.status; }
+  fseek(f, 0, SEEK_END);
+  long fsz = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (fsz <= 0) { fclose(f); st.status = TLAC_ERR_TRACE; if (stats) *stats = st; return st.status; }
+  char *buf = malloc((size_t)fsz + 1);
+  if (!buf) { fclose(f); perror("malloc"); abort(); }
+  size_t rd = fread(buf, 1, (size_t)fsz, f);
+  fclose(f);
+  buf[rd] = '\0';
+
+  const char *p = buf;
+  jval_t *root = jparse(&p);
+  if (!root) { free(buf); st.status = TLAC_ERR_TRACE; if (stats) *stats = st; return st.status; }
+  const jval_t *trace = jselect_trace(root, selector);
+  if (!trace || trace->type != JT_ARR || trace->len == 0) {
+    jval_free(root); free(buf);
+    st.status = TLAC_ERR_TRACE;
+    if (stats) *stats = st;
+    return st.status;
+  }
+
+  int nv = tl_spec.nvars;
+  V bvals[nv ? nv : 1];
+  const jval_t *jv0 = jobj_get(trace->items[0], "vars");
+  size_t init_match = SIZE_MAX;
+  for (size_t i = 0; i < init_n; i++) {
+    box_slots_to(init_slots + i * (size_t)ns_stride, bvals, nv);
+    if (jmatch_vars(bvals, jv0)) { init_match = i; break; }
+  }
+  if (init_match == SIZE_MAX) {
+    jval_free(root); free(buf);
+    st.status = TLAC_ERR_TRACE;
+    if (stats) *stats = st;
+    return st.status;
+  }
+
+  int rc = tlac_fuzz_reset(init_match);
+  st.init_idx = init_match;
+  if (rc == TLAC_OK && on_reset) {
+    int cb = on_reset(ctx, init_match);
+    if (cb != TLAC_BFS_CB_OK) rc = cb == TLAC_BFS_CB_SKIP ? TLAC_OK : cb;
+  }
+
+  for (size_t t = 1; rc == TLAC_OK && t < trace->len; t++) {
+    rc = tlac_fuzz_enumerate_next();
+    if (rc != TLAC_OK) break;
+    const jval_t *jvt = jobj_get(trace->items[t], "vars");
+    const jval_t *jat = jobj_get(trace->items[t], "action");
+    const char *want_act = (jat && jat->type == JT_STR && strcmp(jat->str, "Initial predicate") != 0) ? jat->str : NULL;
+    size_t match = SIZE_MAX, fallback = SIZE_MAX;
+    for (size_t k = 0; k < succ_n; k++) {
+      box_slots_to(succ_slots + succs[k].slot_off, bvals, nv);
+      if (!jmatch_vars(bvals, jvt)) continue;
+      if (fallback == SIZE_MAX) fallback = k;
+      if (!want_act || strcmp(tlac_fuzz_succ_act_name(k), want_act) == 0) { match = k; break; }
+    }
+    if (match == SIZE_MAX) match = fallback;
+    if (match == SIZE_MAX) { rc = TLAC_ERR_TRACE; break; }
+    const char *an = tlac_fuzz_succ_act_name(match);
+    rc = tlac_fuzz_select_next(match);
+    if (rc != TLAC_OK) break;
+    st.steps++;
+    if (on_step) {
+      int cb = on_step(ctx, an, t, match);
+      if (cb != TLAC_BFS_CB_OK) { rc = cb == TLAC_BFS_CB_SKIP ? TLAC_OK : cb; break; }
+    }
+  }
+
+  jval_free(root);
+  free(buf);
+  st.status = rc;
+  if (stats) *stats = st;
+  return rc;
 }

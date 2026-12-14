@@ -95,7 +95,7 @@ for fn, needle in [("lim1.json", "StepWork"), ("lim2.json", "ResolveStep"), ("li
 PY
 
 TLA_OUT="$W/g1" TLAC_THREADS=4 TLAC_CC_JOBS=${TLAC_CC_JOBS:-2} \
-  TLAC_MAX="StepWork,AttackerCost" \
+  TLAC_MAX="PoolSize,StepWork,AttackerCost" \
   TLAC_WORK_BURST="StepWork:3" \
   TLAC_WORK_CYCLE="StepWork" \
   TLAC_WORK_MACRO="StepWork:RecvValidTx,RecvOrphan,RecvInvalidTx,RecvDupProbe" \
@@ -207,4 +207,14 @@ assert s2["metrics"]["action:StepWork"]["class"] == "O(N)"
 assert s2["envelope"]["exceeds_budget"] is False
 PY
 
-echo "ALL WORK STAGE 1+2+3 TESTS PASSED"
+SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -g -O1"
+FC=${CC:-gcc}
+TLA_OUT="$W/fl" TLAC_CC_JOBS=${TLAC_CC_JOBS:-2} TLAC_FUZZ_LIB=1 \
+  TLAC_MAX="PoolSize,StepWork" TLAC_FUZZ_CFLAGS="$SAN" CC="$FC" \
+  "$T" "$D/specs" m_work m_work 60 > /dev/null
+FD=$(find "$W/fl/tlac" -type d -name m_work | head -1)
+"$FC" $SAN -Wall -Wextra -I"$FD" "$D/fuzz_cost_test.c" "$FD/libtlac_model.a" -pthread -o "$W/fuzz_cost"
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 "$W/fuzz_cost" "$W/g1.json" > /dev/null
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 TLAC_BFS_JOBS=4 "$W/fuzz_cost" "$W/g1.json" > /dev/null
+
+echo "ALL WORK STAGE 1+2+3+4 TESTS PASSED"
