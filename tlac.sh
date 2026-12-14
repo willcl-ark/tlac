@@ -423,7 +423,7 @@ if [ $RC = 4 ]; then
   echo "$C | refused | $(grep -m1 -oE 'refused: .*|TLAC_DISK refused: .*' "$O/$C.out" | head -c 300) | ? | trace 0 states"
   exit 4
 fi
-V=$(grep -m1 -oE "Model checking completed. No error has been found.|Invariant [A-Za-z0-9_]+ is violated|Action property [A-Za-z0-9_]+ is violated|Temporal properties were violated|Deadlock reached|Budget [A-Za-z0-9_@]+ exceeded[^.\n]*|Error: [^.]*|TLAC_DISK: [^;]*" "$O/$C.out")
+V=$(grep -m1 -oE "Model checking completed. No error has been found.|Invariant [A-Za-z0-9_]+ is violated|Action property [A-Za-z0-9_]+ is violated|Temporal properties were violated|Deadlock reached|Budget [A-Za-z0-9_@(),/]+ exceeded[^.\n]*|Error: [^.]*|TLAC_DISK: [^;]*" "$O/$C.out")
 S=$(grep -oE "[0-9,]+ distinct states found" "$O/$C.out" | tail -1)
 T=$(grep -cE "^State [0-9]+:" "$O/$C.out")
 F=$(grep -oE "Finished in [0-9.]+s" "$O/$C.out" | grep -oE "[0-9.]+")

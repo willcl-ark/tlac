@@ -94,4 +94,80 @@ for fn, needle in [("lim1.json", "StepWork"), ("lim2.json", "ResolveStep"), ("li
     assert lj["budget_exceeded"] is True and needle in lj["budget_error"], (fn, lj)
 PY
 
-echo "ALL WORK STAGE 1 TESTS PASSED"
+TLA_OUT="$W/g1" TLAC_THREADS=4 TLAC_CC_JOBS=${TLAC_CC_JOBS:-2} \
+  TLAC_MAX="StepWork,AttackerCost" \
+  TLAC_WORK_BURST="StepWork:3" \
+  TLAC_WORK_CYCLE="StepWork" \
+  TLAC_WORK_MACRO="StepWork:RecvValidTx,RecvOrphan,RecvInvalidTx,RecvDupProbe" \
+  TLAC_MAX_JSON="$W/g1.json" \
+  "$T" "$D/specs" m_work m_work 60 > /dev/null
+
+TLA_OUT="$W/g2" TLAC_THREADS=2 TLAC_CC_JOBS=${TLAC_CC_JOBS:-2} \
+  TLAC_MAX="StepWork,AttackerCost" \
+  TLAC_WORK_CYCLE="StepWork/AttackerCost" \
+  TLAC_MAX_JSON="$W/g2.json" \
+  "$T" "$D/specs" m_work m_work 60 > /dev/null
+
+TLA_OUT="$W/g3" TLAC_THREADS=2 TLAC_CC_JOBS=${TLAC_CC_JOBS:-2} \
+  TLAC_MAX="W,C" TLAC_WORK_CYCLE="W" TLAC_MAX_JSON="$W/g3.json" \
+  "$T" "$D/specs" m_work_graph m_work_graph 60 > /dev/null
+
+TLA_OUT="$W/g4" TLAC_THREADS=2 TLAC_CC_JOBS=${TLAC_CC_JOBS:-2} \
+  TLAC_MAX="W,C" TLAC_WORK_CYCLE="W/C" TLAC_MAX_JSON="$W/g4.json" \
+  "$T" "$D/specs" m_work_graph m_work_graph 60 > /dev/null
+
+TLA_OUT="$W/g5" TLAC_THREADS=2 TLAC_CC_JOBS=${TLAC_CC_JOBS:-2} \
+  TLAC_MAX="W" TLAC_WORK_MACRO="W:ToA" TLAC_MAX_JSON="$W/g5.json" \
+  "$T" "$D/specs" m_work_graph m_work_loop 60 > /dev/null
+
+set +e
+TLA_OUT="$W/gl1" TLAC_THREADS=2 TLAC_CC_JOBS=${TLAC_CC_JOBS:-2} \
+  TLAC_MAX="StepWork" TLAC_WORK_BURST="StepWork:3" TLAC_WORK_BURST_LIMIT=20 \
+  TLAC_MAX_JSON="$W/gl1.json" "$T" "$D/specs" m_work m_work 60 > /dev/null
+GRC1=$?
+TLA_OUT="$W/gl2" TLAC_THREADS=2 TLAC_CC_JOBS=${TLAC_CC_JOBS:-2} \
+  TLAC_MAX="StepWork,AttackerCost" TLAC_WORK_CYCLE="StepWork/AttackerCost" TLAC_WORK_CYCLE_LIMIT=10 \
+  TLAC_MAX_JSON="$W/gl2.json" "$T" "$D/specs" m_work m_work 60 > /dev/null
+GRC2=$?
+TLA_OUT="$W/gl3" TLAC_THREADS=2 TLAC_CC_JOBS=${TLAC_CC_JOBS:-2} \
+  TLAC_MAX="StepWork" TLAC_WORK_MACRO="StepWork:RecvValidTx,RecvOrphan,RecvInvalidTx,RecvDupProbe" \
+  TLAC_WORK_MACRO_LIMIT=15 TLAC_MAX_JSON="$W/gl3.json" "$T" "$D/specs" m_work m_work 60 > /dev/null
+GRC3=$?
+mkdir -p "$W/d3"
+TLA_OUT="$W/gdisk" TLAC_THREADS=2 TLAC_CC_JOBS=${TLAC_CC_JOBS:-2} \
+  TLAC_DISK="$W/d3" TLAC_MAX="StepWork" TLAC_WORK_BURST="StepWork:2" \
+  "$T" "$D/specs" m_work m_work 60 > /dev/null
+GRC4=$?
+set -e
+
+[ "$GRC1" = 12 ] || { echo "FAIL gl1 rc=$GRC1"; exit 1; }
+[ "$GRC2" = 12 ] || { echo "FAIL gl2 rc=$GRC2"; exit 1; }
+[ "$GRC3" = 12 ] || { echo "FAIL gl3 rc=$GRC3"; exit 1; }
+[ "$GRC4" = 4 ] || { echo "FAIL gdisk rc=$GRC4"; exit 1; }
+
+python3 - "$W" << 'PY'
+import json, os, sys
+W = sys.argv[1]
+g1 = json.load(open(os.path.join(W, "g1.json")))["graph"]
+assert g1["burst"]["max"] == 27 and len(g1["burst"]["steps"]) == 3
+assert g1["cycle"]["unbounded"] is False and g1["cycle"]["num"] == 6 and g1["cycle"]["den"] == 1
+assert g1["macro"]["unbounded"] is False and g1["macro"]["max"] == 16 and g1["macro"]["trigger_action"] == "RecvValidTx" and g1["macro"]["internal_steps"] == 2
+
+g2 = json.load(open(os.path.join(W, "g2.json")))["graph"]
+assert g2["cycle"]["unbounded"] is True and g2["cycle"]["num"] == 6 and g2["cycle"]["cycle_steps"][0]["action"] == "RecvDupProbe"
+
+g3 = json.load(open(os.path.join(W, "g3.json")))["graph"]
+assert g3["cycle"]["unbounded"] is False and g3["cycle"]["num"] == 13 and g3["cycle"]["den"] == 3 and len(g3["cycle"]["cycle_steps"]) == 3
+
+g4 = json.load(open(os.path.join(W, "g4.json")))["graph"]
+assert g4["cycle"]["unbounded"] is False and g4["cycle"]["num"] == 13 and g4["cycle"]["den"] == 2 and len(g4["cycle"]["cycle_steps"]) == 3
+
+g5 = json.load(open(os.path.join(W, "g5.json")))["graph"]
+assert g5["macro"]["unbounded"] is True and g5["macro"]["max"] == 8 and g5["macro"]["trigger_action"] == "ToA"
+
+for fn, key in [("gl1.json", "burst"), ("gl2.json", "cycle"), ("gl3.json", "macro")]:
+    d = json.load(open(os.path.join(W, fn)))
+    assert d["budget_exceeded"] is True and d["graph"][key]["exceeded"] is True, (fn, d)
+PY
+
+echo "ALL WORK STAGE 1+2 TESTS PASSED"

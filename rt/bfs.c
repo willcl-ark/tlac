@@ -98,6 +98,38 @@ static amx_act_tstat_t **amx_tstat;
 static int budget_violated;
 static char budget_msg[256];
 static void (*wgraph_json_hook)(FILE *f);
+static int WGRAPH;
+typedef struct { uint32_t from, to; int32_t act_id; int32_t w_b, w_c, w_cost, w_m; } wedge_t;
+typedef struct { wedge_t *p; uint64_t n, cap; } __attribute__((aligned(64))) welog_t;
+static welog_t *welogs;
+static int64_t *wg_rbuf;
+static int wg_burst_k, wg_burst_m = -1, wg_burst_has_lim;
+static int64_t wg_burst_lim;
+static int wg_cycle_on, wg_cycle_m = -1, wg_cycle_cost_m = -1, wg_cycle_has_lim;
+static double wg_cycle_lim;
+static int wg_macro_on, wg_macro_m = -1, wg_macro_has_lim;
+static int64_t wg_macro_lim;
+static uint8_t *wg_ext_act;
+static int wg_nact;
+static int wg_b_has, wg_b_exc;
+static int64_t wg_b_val;
+static uint32_t wg_b_start;
+static wedge_t *wg_b_steps;
+static int wg_c_has, wg_c_unb, wg_c_exc;
+static int64_t wg_c_num, wg_c_den;
+static uint32_t wg_c_start;
+static wedge_t *wg_c_steps;
+static size_t wg_c_len;
+static int wg_m_has, wg_m_unb, wg_m_exc;
+static int64_t wg_m_val;
+static uint32_t wg_m_start;
+static wedge_t *wg_m_steps;
+static size_t wg_m_len, wg_m_cyc_start;
+static int wg_m_has_cyc;
+static void wgraph_init(void);
+static void wgraph_record(uint32_t from, uint32_t to, int aid, const int64_t *r);
+static void wgraph_analyze(void);
+static void wgraph_print(void);
 static volatile sig_atomic_t bfsdone;
 static atomic_int mxlk;
 static FILE *ofp;
@@ -2687,7 +2719,8 @@ static inline void tl_emit_impl(V *s0, V *s1, int chk) {
   int pr = persist_and_pack(s1, psb, &ps, w, 1, use_rflt);
   if (!pr) outside(s1, 0, 0);
   if (pr < 0) goto dup;
-  if (__builtin_expect(NAMAX, 0)) amax_eval_vals(s0, ps, (int64_t)head_ix, 0, NULL);
+  int64_t *amx_r = WGRAPH ? wg_rbuf + (size_t)tid * (size_t)NAMAX : NULL;
+  if (__builtin_expect(NAMAX, 0)) amax_eval_vals(s0, ps, (int64_t)head_ix, 0, amx_r);
 #ifdef TLAC_STATS
   if (!tl_spec.view) act_stats_record(tl_act_id, w, shash(w));
 #endif
@@ -2783,6 +2816,7 @@ static inline void tl_emit_impl(V *s0, V *s1, int chk) {
     l->p[cur_rec]++;
   }
   if (LIVE && isnew) npush((uint64_t)idx);
+  if (__builtin_expect(WGRAPH, 0)) wgraph_record((uint32_t)head_ix, (uint32_t)idx, cur_act_id(), amx_r);
   TL_REL0(m);
   TL_LEAVE();
 }
@@ -4939,6 +4973,1025 @@ static void oracle_disk_sample(void) {
   free(rb);
 }
 
+static int wg_find_amax(const char *name) {
+  for (int k = 0; k < NAMAX; k++) if (strcmp(tl_spec.amaxnames[k], name) == 0) return k;
+  fprintf(stderr, "unknown action-level TLAC_MAX metric: %s\n", name);
+  exit(2);
+}
+
+static int wg_find_act(const char *name) {
+  for (int a = 0; a < tl_spec.nactops; a++) if (strcmp(tl_spec.actopnames[a], name) == 0) return a;
+  fprintf(stderr, "unknown action name in TLAC_WORK_MACRO: %s\n", name);
+  exit(2);
+}
+
+static void wgraph_write_json(FILE *f);
+
+static void wgraph_init(void) {
+  const char *eb = getenv("TLAC_WORK_BURST");
+  const char *ec = getenv("TLAC_WORK_CYCLE");
+  const char *em = getenv("TLAC_WORK_MACRO");
+  if ((!eb || !*eb) && (!ec || !*ec) && (!em || !*em)) return;
+  if (NAMAX <= 0) {
+    fprintf(stderr, "TLAC_WORK_* requires at least one action-level metric in TLAC_MAX\n");
+    exit(2);
+  }
+  wg_nact = amx_nact();
+  if (eb && *eb) {
+    const char *col = strchr(eb, ':');
+    if (col) {
+      char *mn = strndup(eb, (size_t)(col - eb));
+      if (!mn) { perror("strndup"); exit(75); }
+      wg_burst_m = wg_find_amax(mn);
+      free(mn);
+      wg_burst_k = atoi(col + 1);
+    } else {
+      wg_burst_m = 0;
+      wg_burst_k = atoi(eb);
+    }
+    if (wg_burst_k < 1) { fprintf(stderr, "invalid TLAC_WORK_BURST: %s\n", eb); exit(2); }
+    const char *bl = getenv("TLAC_WORK_BURST_LIMIT");
+    if (bl && *bl) { wg_burst_has_lim = 1; wg_burst_lim = strtoll(bl, NULL, 10); }
+  }
+  if (ec && *ec) {
+    wg_cycle_on = 1;
+    if (strcmp(ec, "1") == 0) {
+      wg_cycle_m = 0;
+      wg_cycle_cost_m = -1;
+    } else {
+      const char *sl = strchr(ec, '/');
+      if (sl) {
+        char *mn = strndup(ec, (size_t)(sl - ec));
+        if (!mn) { perror("strndup"); exit(75); }
+        wg_cycle_m = wg_find_amax(mn);
+        free(mn);
+        wg_cycle_cost_m = wg_find_amax(sl + 1);
+      } else {
+        wg_cycle_m = wg_find_amax(ec);
+        wg_cycle_cost_m = -1;
+      }
+    }
+    const char *cl = getenv("TLAC_WORK_CYCLE_LIMIT");
+    if (cl && *cl) { wg_cycle_has_lim = 1; wg_cycle_lim = strtod(cl, NULL); }
+  }
+  if (em && *em) {
+    wg_macro_on = 1;
+    wg_ext_act = calloc((size_t)wg_nact, 1);
+    if (!wg_ext_act) { perror("calloc"); exit(75); }
+    const char *acts = em;
+    const char *col = strchr(em, ':');
+    if (col) {
+      char *mn = strndup(em, (size_t)(col - em));
+      if (!mn) { perror("strndup"); exit(75); }
+      wg_macro_m = wg_find_amax(mn);
+      free(mn);
+      acts = col + 1;
+    } else {
+      wg_macro_m = 0;
+    }
+    char *dup = strdup(acts);
+    if (!dup) { perror("strdup"); exit(75); }
+    int n_ext = 0;
+    char *p = dup;
+    while (*p) {
+      while (*p == ' ' || *p == '\t' || *p == ',') p++;
+      if (!*p) break;
+      char *end = strchr(p, ',');
+      if (end) *end = '\0';
+      char *e2 = p + strlen(p);
+      while (e2 > p && (e2[-1] == ' ' || e2[-1] == '\t')) *--e2 = '\0';
+      if (*p) { wg_ext_act[wg_find_act(p)] = 1; n_ext++; }
+      p = end ? end + 1 : p + strlen(p);
+    }
+    free(dup);
+    if (!n_ext) { fprintf(stderr, "TLAC_WORK_MACRO requires at least one external action name\n"); exit(2); }
+    const char *ml = getenv("TLAC_WORK_MACRO_LIMIT");
+    if (ml && *ml) { wg_macro_has_lim = 1; wg_macro_lim = strtoll(ml, NULL, 10); }
+  }
+  WGRAPH = 1;
+  welogs = calloc((size_t)NT, sizeof(welog_t));
+  wg_rbuf = calloc((size_t)NT * (size_t)NAMAX, sizeof(int64_t));
+  if (!welogs || !wg_rbuf) { perror("calloc"); exit(75); }
+  wgraph_json_hook = wgraph_write_json;
+}
+
+static void wgraph_record(uint32_t from, uint32_t to, int aid, const int64_t *r) {
+  welog_t *l = &welogs[tid];
+  if (l->n == l->cap) {
+    uint64_t nc = l->cap ? l->cap * 2 : 1024;
+    l->p = realloc(l->p, (size_t)nc * sizeof(wedge_t));
+    if (!l->p) { perror("realloc"); exit(75); }
+    l->cap = nc;
+  }
+  int a = (aid >= 0 && aid < wg_nact) ? aid : 0;
+  wedge_t e;
+  e.from = from;
+  e.to = to;
+  e.act_id = a;
+  e.w_b = wg_burst_m >= 0 ? (int32_t)r[wg_burst_m] : 0;
+  e.w_c = wg_cycle_m >= 0 ? (int32_t)r[wg_cycle_m] : 0;
+  e.w_cost = wg_cycle_cost_m >= 0 ? (int32_t)r[wg_cycle_cost_m] : 1;
+  e.w_m = wg_macro_m >= 0 ? (int32_t)r[wg_macro_m] : 0;
+  if (wg_cycle_cost_m >= 0 && e.w_cost < 0) tl_fail(75 | TL_LOCAL, "TLAC_WORK_CYCLE cost metric must be non-negative");
+  l->p[l->n++] = e;
+}
+
+static void wg_tarjan(uint32_t N, const uint64_t *head, const wedge_t *E,
+                      const uint8_t *node_ok, const uint8_t *edge_ok,
+                      uint32_t *comp, uint32_t *comp_sz, uint32_t *ncomp_out) {
+  uint32_t *idx = calloc(N, sizeof(uint32_t));
+  uint32_t *low = calloc(N, sizeof(uint32_t));
+  uint32_t *tstk = malloc((size_t)N * sizeof(uint32_t));
+  uint8_t *on = calloc(N, 1);
+  uint32_t *cu = malloc((size_t)N * sizeof(uint32_t));
+  uint64_t *ce = malloc((size_t)N * sizeof(uint64_t));
+  if (!idx || !low || !tstk || !on || !cu || !ce) { perror("malloc"); exit(75); }
+  for (uint32_t i = 0; i < N; i++) comp[i] = UINT32_MAX;
+  uint32_t timer = 0, tsp = 0, nc = 0;
+  for (uint32_t s = 0; s < N; s++) {
+    if ((node_ok && !node_ok[s]) || idx[s]) continue;
+    uint32_t sp = 0;
+    cu[sp] = s; ce[sp] = head[s]; sp++;
+    idx[s] = low[s] = ++timer;
+    tstk[tsp++] = s; on[s] = 1;
+    while (sp > 0) {
+      uint32_t u = cu[sp - 1];
+      uint64_t ei = ce[sp - 1], end = head[u + 1];
+      while (ei < end && ((edge_ok && !edge_ok[ei]) || (node_ok && !node_ok[E[ei].to]))) ei++;
+      if (ei < end) {
+        ce[sp - 1] = ei + 1;
+        uint32_t v = E[ei].to;
+        if (!idx[v]) {
+          idx[v] = low[v] = ++timer;
+          tstk[tsp++] = v; on[v] = 1;
+          cu[sp] = v; ce[sp] = head[v]; sp++;
+        } else if (on[v]) {
+          if (idx[v] < low[u]) low[u] = idx[v];
+        }
+      } else {
+        sp--;
+        if (sp > 0) {
+          uint32_t pu = cu[sp - 1];
+          if (low[u] < low[pu]) low[pu] = low[u];
+        }
+        if (low[u] == idx[u]) {
+          comp_sz[nc] = 0;
+          for (;;) {
+            uint32_t w = tstk[--tsp];
+            on[w] = 0;
+            comp[w] = nc;
+            comp_sz[nc]++;
+            if (w == u) break;
+          }
+          nc++;
+        }
+      }
+    }
+  }
+  *ncomp_out = nc;
+  free(idx); free(low); free(tstk); free(on); free(cu); free(ce);
+}
+
+static inline int64_t wg_ew(const wedge_t *e, int kind) {
+  return kind == 0 ? (int64_t)e->w_c : (int64_t)e->w_m;
+}
+
+static inline int64_t wg_ec(const wedge_t *e, int use_cost) {
+  return use_cost ? (int64_t)e->w_cost : 1ll;
+}
+
+static int wg_scc_pos_cycle(uint32_t sn, const uint32_t *nodes, const uint64_t *head, const wedge_t *E,
+                            const uint8_t *edge_ok, const int32_t *lmap, int scaled, int64_t num, int64_t den,
+                            int use_cost, int kind, wedge_t **out_cyc, size_t *out_len) {
+  for (uint32_t lu = 0; lu < sn; lu++) {
+    uint32_t u = nodes[lu];
+    for (uint64_t ei = head[u]; ei < head[u + 1]; ei++) {
+      if ((edge_ok && !edge_ok[ei]) || E[ei].to != u) continue;
+      int64_t w = wg_ew(&E[ei], kind);
+      int64_t c = wg_ec(&E[ei], use_cost);
+      __int128 sw = scaled ? ((__int128)w * (__int128)den - (__int128)c * (__int128)num) : (__int128)w;
+      if (sw > 0) {
+        wedge_t *cy = malloc(sizeof(wedge_t));
+        if (!cy) { perror("malloc"); exit(75); }
+        cy[0] = E[ei];
+        *out_cyc = cy;
+        *out_len = 1;
+        return 1;
+      }
+    }
+  }
+  if (sn <= 1) return 0;
+  __int128 *dist = calloc(sn, sizeof(__int128));
+  uint64_t *pe = malloc((size_t)sn * sizeof(uint64_t));
+  uint32_t *cnt = calloc(sn, sizeof(uint32_t));
+  uint8_t *inq = malloc(sn);
+  uint32_t qcap = sn + 1;
+  uint32_t *q = malloc((size_t)qcap * sizeof(uint32_t));
+  if (!dist || !pe || !cnt || !inq || !q) { perror("malloc"); exit(75); }
+  uint32_t qh = 0, qt = 0;
+  for (uint32_t i = 0; i < sn; i++) { pe[i] = UINT64_MAX; inq[i] = 1; q[qt++] = i; }
+  int found = 0;
+  uint32_t hit = 0;
+  while (qh != qt) {
+    uint32_t lu = q[qh++];
+    if (qh == qcap) qh = 0;
+    inq[lu] = 0;
+    uint32_t u = nodes[lu];
+    for (uint64_t ei = head[u]; ei < head[u + 1]; ei++) {
+      if (edge_ok && !edge_ok[ei]) continue;
+      int32_t lv = lmap[E[ei].to];
+      if (lv < 0) continue;
+      int64_t w = wg_ew(&E[ei], kind);
+      int64_t c = wg_ec(&E[ei], use_cost);
+      __int128 sw = scaled ? ((__int128)w * (__int128)den - (__int128)c * (__int128)num) : (__int128)w;
+      __int128 nd = dist[lu] + sw;
+      if (nd > dist[lv]) {
+        dist[lv] = nd;
+        pe[lv] = ei;
+        cnt[lv] = cnt[lu] + 1;
+        if (cnt[lv] >= sn) { found = 1; hit = (uint32_t)lv; goto done; }
+        if (!inq[lv]) {
+          q[qt++] = (uint32_t)lv;
+          if (qt == qcap) qt = 0;
+          inq[lv] = 1;
+        }
+      }
+    }
+  }
+done:
+  if (found) {
+    uint32_t x = hit;
+    for (uint32_t i = 0; i < sn; i++) x = (uint32_t)lmap[E[pe[x]].from];
+    wedge_t *rev = malloc((size_t)sn * sizeof(wedge_t));
+    if (!rev) { perror("malloc"); exit(75); }
+    size_t len = 0;
+    uint32_t cur = x;
+    do {
+      uint64_t ei = pe[cur];
+      rev[len++] = E[ei];
+      cur = (uint32_t)lmap[E[ei].from];
+    } while (cur != x && len < sn);
+    wedge_t *cy = malloc(len * sizeof(wedge_t));
+    if (!cy) { perror("malloc"); exit(75); }
+    for (size_t i = 0; i < len; i++) cy[i] = rev[len - 1 - i];
+    free(rev);
+    *out_cyc = cy;
+    *out_len = len;
+  }
+  free(dist); free(pe); free(cnt); free(inq); free(q);
+  return found;
+}
+
+static void wg_rotate_cycle(wedge_t *cy, size_t len) {
+  if (len <= 1) return;
+  size_t best = 0;
+  for (size_t i = 1; i < len; i++) if (cy[i].from < cy[best].from) best = i;
+  if (!best) return;
+  wedge_t *tmp = malloc(len * sizeof(wedge_t));
+  if (!tmp) { perror("malloc"); exit(75); }
+  for (size_t i = 0; i < len; i++) tmp[i] = cy[(best + i) % len];
+  memcpy(cy, tmp, len * sizeof(wedge_t));
+  free(tmp);
+}
+
+static int wg_scc_max_ratio(uint32_t sn, const uint32_t *nodes, const uint64_t *head, const wedge_t *E,
+                            const int32_t *lmap, int use_cost,
+                            int64_t *out_num, int64_t *out_den, wedge_t **out_cyc, size_t *out_len) {
+  uint64_t seed_e = UINT64_MAX;
+  for (uint32_t lu = 0; lu < sn && seed_e == UINT64_MAX; lu++) {
+    uint32_t u = nodes[lu];
+    for (uint64_t ei = head[u]; ei < head[u + 1]; ei++) {
+      if (lmap[E[ei].to] < 0) continue;
+      if (wg_ec(&E[ei], use_cost) > 0) { seed_e = ei; break; }
+    }
+  }
+  if (seed_e == UINT64_MAX) return 0;
+
+  wedge_t *best_cyc = NULL;
+  size_t best_len = 0;
+  int64_t best_num = 0, best_den = 1;
+  {
+    uint32_t src = (uint32_t)lmap[E[seed_e].to];
+    uint32_t dst = (uint32_t)lmap[E[seed_e].from];
+    if (src == dst) {
+      best_cyc = malloc(sizeof(wedge_t));
+      if (!best_cyc) { perror("malloc"); exit(75); }
+      best_cyc[0] = E[seed_e];
+      best_len = 1;
+      best_num = E[seed_e].w_c;
+      best_den = wg_ec(&E[seed_e], use_cost);
+    } else {
+      uint64_t *pe = malloc((size_t)sn * sizeof(uint64_t));
+      uint8_t *vis = calloc(sn, 1);
+      uint32_t *q = malloc((size_t)sn * sizeof(uint32_t));
+      if (!pe || !vis || !q) { perror("malloc"); exit(75); }
+      uint32_t qh = 0, qt = 0;
+      vis[src] = 1; q[qt++] = src;
+      while (qh < qt && !vis[dst]) {
+        uint32_t lu = q[qh++];
+        uint32_t u = nodes[lu];
+        for (uint64_t ei = head[u]; ei < head[u + 1]; ei++) {
+          int32_t lv = lmap[E[ei].to];
+          if (lv < 0 || vis[lv]) continue;
+          vis[lv] = 1;
+          pe[lv] = ei;
+          q[qt++] = (uint32_t)lv;
+          if ((uint32_t)lv == dst) break;
+        }
+      }
+      wedge_t *rev = malloc((size_t)(sn + 1) * sizeof(wedge_t));
+      if (!rev) { perror("malloc"); exit(75); }
+      size_t plen = 0;
+      uint32_t cur = dst;
+      while (cur != src) {
+        uint64_t ei = pe[cur];
+        rev[plen++] = E[ei];
+        cur = (uint32_t)lmap[E[ei].from];
+      }
+      best_len = plen + 1;
+      best_cyc = malloc(best_len * sizeof(wedge_t));
+      if (!best_cyc) { perror("malloc"); exit(75); }
+      best_cyc[0] = E[seed_e];
+      best_num = E[seed_e].w_c;
+      best_den = wg_ec(&E[seed_e], use_cost);
+      for (size_t i = 0; i < plen; i++) {
+        best_cyc[1 + i] = rev[plen - 1 - i];
+        best_num += best_cyc[1 + i].w_c;
+        best_den += wg_ec(&best_cyc[1 + i], use_cost);
+      }
+      free(rev); free(pe); free(vis); free(q);
+    }
+  }
+
+  uint64_t *pi = malloc((size_t)sn * sizeof(uint64_t));
+  uint32_t *pnext = malloc((size_t)sn * sizeof(uint32_t));
+  double *eta = malloc((size_t)sn * sizeof(double));
+  double *dist = malloc((size_t)sn * sizeof(double));
+  uint8_t *st = malloc(sn);
+  uint32_t *chain = malloc((size_t)sn * sizeof(uint32_t));
+  if (!pi || !pnext || !eta || !dist || !st || !chain) { perror("malloc"); exit(75); }
+  for (uint32_t lu = 0; lu < sn; lu++) {
+    uint32_t u = nodes[lu];
+    uint64_t be = UINT64_MAX;
+    for (uint64_t ei = head[u]; ei < head[u + 1]; ei++) {
+      if (lmap[E[ei].to] < 0) continue;
+      if (be == UINT64_MAX || E[ei].w_c > E[be].w_c || (E[ei].w_c == E[be].w_c && wg_ec(&E[ei], use_cost) > wg_ec(&E[be], use_cost))) be = ei;
+    }
+    pi[lu] = be;
+  }
+  for (int iter = 0; iter < 64; iter++) {
+    for (uint32_t lu = 0; lu < sn; lu++) { pnext[lu] = (uint32_t)lmap[E[pi[lu]].to]; st[lu] = 0; }
+    for (uint32_t s = 0; s < sn; s++) {
+      if (st[s]) continue;
+      size_t cl = 0;
+      uint32_t cur = s;
+      while (!st[cur]) { st[cur] = 1; chain[cl++] = cur; cur = pnext[cur]; }
+      if (st[cur] == 1) {
+        size_t pos = cl;
+        while (pos > 0 && chain[pos - 1] != cur) pos--;
+        size_t cs = pos - 1;
+        int64_t sw = 0, sc = 0;
+        for (size_t i = cs; i < cl; i++) {
+          const wedge_t *e = &E[pi[chain[i]]];
+          sw += e->w_c;
+          sc += wg_ec(e, use_cost);
+        }
+        double ec = sc > 0 ? (double)sw / (double)sc : -1e300;
+        if (sc > 0 && (__int128)sw * (__int128)best_den > (__int128)best_num * (__int128)sc) {
+          size_t nlen = cl - cs;
+          wedge_t *nc = malloc(nlen * sizeof(wedge_t));
+          if (!nc) { perror("malloc"); exit(75); }
+          for (size_t i = 0; i < nlen; i++) nc[i] = E[pi[chain[cs + i]]];
+          free(best_cyc);
+          best_cyc = nc;
+          best_len = nlen;
+          best_num = sw;
+          best_den = sc;
+        }
+        eta[cur] = ec;
+        dist[cur] = 0.0;
+        st[cur] = 2;
+        for (size_t i = cl; i-- > cs + 1;) {
+          uint32_t u = chain[i];
+          const wedge_t *e = &E[pi[u]];
+          eta[u] = ec;
+          dist[u] = ((double)e->w_c - ec * (double)wg_ec(e, use_cost)) + dist[pnext[u]];
+          st[u] = 2;
+        }
+        for (size_t i = cs; i-- > 0;) {
+          uint32_t u = chain[i];
+          const wedge_t *e = &E[pi[u]];
+          eta[u] = ec;
+          dist[u] = ((double)e->w_c - ec * (double)wg_ec(e, use_cost)) + dist[pnext[u]];
+          st[u] = 2;
+        }
+      } else {
+        double ec = eta[cur];
+        for (size_t i = cl; i-- > 0;) {
+          uint32_t u = chain[i];
+          const wedge_t *e = &E[pi[u]];
+          eta[u] = ec;
+          dist[u] = ((double)e->w_c - ec * (double)wg_ec(e, use_cost)) + dist[pnext[u]];
+          st[u] = 2;
+        }
+      }
+    }
+    int imp = 0;
+    for (uint32_t lu = 0; lu < sn; lu++) {
+      uint32_t u = nodes[lu];
+      double eu = eta[lu], du = dist[lu];
+      double best_e = eu, best_d = du;
+      uint64_t best_pi = pi[lu];
+      double eps = 1e-12 * (1.0 + (eu < 0 ? -eu : eu) + (du < 0 ? -du : du));
+      for (uint64_t ei = head[u]; ei < head[u + 1]; ei++) {
+        int32_t lv = lmap[E[ei].to];
+        if (lv < 0) continue;
+        double ev = eta[lv];
+        if (ev > best_e + eps) {
+          best_e = ev;
+          best_d = ((double)E[ei].w_c - ev * (double)wg_ec(&E[ei], use_cost)) + dist[lv];
+          best_pi = ei;
+        } else if (ev >= best_e - eps && ev <= best_e + eps) {
+          double nd = ((double)E[ei].w_c - ev * (double)wg_ec(&E[ei], use_cost)) + dist[lv];
+          if (nd > best_d + eps) {
+            best_d = nd;
+            best_pi = ei;
+          }
+        }
+      }
+      if (best_pi != pi[lu]) { pi[lu] = best_pi; imp = 1; }
+    }
+    if (!imp) break;
+  }
+  free(pi); free(pnext); free(eta); free(dist); free(st); free(chain);
+
+  for (;;) {
+    wedge_t *cy = NULL;
+    size_t cl = 0;
+    if (!wg_scc_pos_cycle(sn, nodes, head, E, NULL, lmap, 1, best_num, best_den, use_cost, 0, &cy, &cl)) break;
+    int64_t sw = 0, sc = 0;
+    for (size_t i = 0; i < cl; i++) { sw += cy[i].w_c; sc += wg_ec(&cy[i], use_cost); }
+    if (sc <= 0 || (__int128)sw * (__int128)best_den <= (__int128)best_num * (__int128)sc) { free(cy); break; }
+    free(best_cyc);
+    best_cyc = cy;
+    best_len = cl;
+    best_num = sw;
+    best_den = sc;
+  }
+
+  wg_rotate_cycle(best_cyc, best_len);
+  *out_num = best_num;
+  *out_den = best_den;
+  *out_cyc = best_cyc;
+  *out_len = best_len;
+  return 1;
+}
+
+static void wg_run_burst(uint32_t N, const uint64_t *head, const wedge_t *E) {
+  int K = wg_burst_k;
+  int64_t *prev = calloc(N, sizeof(int64_t));
+  int64_t *cur = malloc((size_t)N * sizeof(int64_t));
+  uint32_t *st_prev = malloc((size_t)N * sizeof(uint32_t));
+  uint32_t *st_cur = malloc((size_t)N * sizeof(uint32_t));
+  uint64_t *pe = malloc((size_t)K * (size_t)N * sizeof(uint64_t));
+  if (!prev || !cur || !st_prev || !st_cur || !pe) { perror("malloc"); exit(75); }
+  for (uint32_t i = 0; i < N; i++) st_prev[i] = i;
+  for (int s = 0; s < K; s++) {
+    for (uint32_t i = 0; i < N; i++) { cur[i] = INT64_MIN; st_cur[i] = UINT32_MAX; pe[(size_t)s * N + i] = UINT64_MAX; }
+    for (uint32_t u = 0; u < N; u++) {
+      if (parent[u] == HOLE || prev[u] == INT64_MIN) continue;
+      int64_t pu = prev[u];
+      uint32_t su = st_prev[u];
+      for (uint64_t ei = head[u]; ei < head[u + 1]; ei++) {
+        uint32_t v = E[ei].to;
+        int64_t cand = pu + (int64_t)E[ei].w_b;
+        if (cand > cur[v] || (cand == cur[v] && su < st_cur[v])) {
+          cur[v] = cand;
+          st_cur[v] = su;
+          pe[(size_t)s * N + v] = ei;
+        }
+      }
+    }
+    int64_t *tp = prev; prev = cur; cur = tp;
+    uint32_t *ts = st_prev; st_prev = st_cur; st_cur = ts;
+  }
+  uint32_t best_v = UINT32_MAX;
+  int64_t best_val = INT64_MIN;
+  uint32_t best_st = UINT32_MAX;
+  for (uint32_t v = 0; v < N; v++) {
+    if (prev[v] == INT64_MIN) continue;
+    if (best_v == UINT32_MAX || prev[v] > best_val || (prev[v] == best_val && st_prev[v] < best_st)) {
+      best_v = v; best_val = prev[v]; best_st = st_prev[v];
+    }
+  }
+  if (best_v != UINT32_MAX) {
+    wg_b_has = 1;
+    wg_b_val = best_val;
+    wg_b_steps = malloc((size_t)K * sizeof(wedge_t));
+    if (!wg_b_steps) { perror("malloc"); exit(75); }
+    uint32_t v = best_v;
+    for (int s = K - 1; s >= 0; s--) {
+      uint64_t ei = pe[(size_t)s * N + v];
+      wg_b_steps[s] = E[ei];
+      v = E[ei].from;
+    }
+    wg_b_start = v;
+    if (wg_burst_has_lim && wg_b_val > wg_burst_lim) wg_b_exc = 1;
+  }
+  free(prev); free(cur); free(st_prev); free(st_cur); free(pe);
+}
+
+static void wg_run_cycle(uint32_t N, uint64_t M, const uint64_t *head, const wedge_t *E) {
+  int use_cost = wg_cycle_cost_m >= 0;
+  uint8_t *node_ok = malloc(N);
+  uint32_t *comp = malloc((size_t)N * sizeof(uint32_t));
+  uint32_t *comp_sz = calloc(N, sizeof(uint32_t));
+  int32_t *lmap = malloc((size_t)N * sizeof(int32_t));
+  uint32_t *c_off = malloc((size_t)(N + 1) * sizeof(uint32_t));
+  uint32_t *c_nodes = malloc((size_t)N * sizeof(uint32_t));
+  if (!node_ok || !comp || !comp_sz || !lmap || !c_off || !c_nodes) { perror("malloc"); exit(75); }
+  for (uint32_t i = 0; i < N; i++) { node_ok[i] = parent[i] != HOLE; lmap[i] = -1; }
+
+  if (use_cost) {
+    uint8_t *e0 = calloc(M ? M : 1, 1);
+    if (!e0) { perror("calloc"); exit(75); }
+    for (uint64_t ei = 0; ei < M; ei++) if (E[ei].w_cost == 0) e0[ei] = 1;
+    uint32_t nc0 = 0;
+    wg_tarjan(N, head, E, node_ok, e0, comp, comp_sz, &nc0);
+    c_off[0] = 0;
+    for (uint32_t c = 0; c < nc0; c++) c_off[c + 1] = c_off[c] + comp_sz[c];
+    uint32_t *cur = calloc(nc0 ? nc0 : 1, sizeof(uint32_t));
+    if (!cur) { perror("calloc"); exit(75); }
+    for (uint32_t u = 0; u < N; u++) if (comp[u] != UINT32_MAX) c_nodes[c_off[comp[u]] + cur[comp[u]]++] = u;
+    free(cur);
+    for (uint32_t c = 0; c < nc0; c++) {
+      uint32_t sn = comp_sz[c];
+      const uint32_t *ns = c_nodes + c_off[c];
+      int has_sl = 0;
+      if (sn == 1) {
+        uint32_t u = ns[0];
+        for (uint64_t ei = head[u]; ei < head[u + 1]; ei++) if (e0[ei] && E[ei].to == u) { has_sl = 1; break; }
+      }
+      if (sn <= 1 && !has_sl) continue;
+      for (uint32_t i = 0; i < sn; i++) lmap[ns[i]] = (int32_t)i;
+      wedge_t *cy = NULL;
+      size_t cl = 0;
+      if (wg_scc_pos_cycle(sn, ns, head, E, e0, lmap, 0, 0, 1, 1, 0, &cy, &cl)) {
+        wg_rotate_cycle(cy, cl);
+        int64_t sw = 0;
+        for (size_t i = 0; i < cl; i++) sw += cy[i].w_c;
+        if (!wg_c_unb || sw > wg_c_num || (sw == wg_c_num && cy[0].from < wg_c_start)) {
+          free(wg_c_steps);
+          wg_c_has = 1;
+          wg_c_unb = 1;
+          wg_c_num = sw;
+          wg_c_den = 0;
+          wg_c_steps = cy;
+          wg_c_len = cl;
+          wg_c_start = cy[0].from;
+        } else {
+          free(cy);
+        }
+      }
+      for (uint32_t i = 0; i < sn; i++) lmap[ns[i]] = -1;
+    }
+    free(e0);
+    if (wg_c_unb) {
+      if (wg_cycle_has_lim) wg_c_exc = 1;
+      free(node_ok); free(comp); free(comp_sz); free(lmap); free(c_off); free(c_nodes);
+      return;
+    }
+  }
+
+  uint32_t nc = 0;
+  wg_tarjan(N, head, E, node_ok, NULL, comp, comp_sz, &nc);
+  c_off[0] = 0;
+  for (uint32_t c = 0; c < nc; c++) c_off[c + 1] = c_off[c] + comp_sz[c];
+  uint32_t *cur = calloc(nc ? nc : 1, sizeof(uint32_t));
+  if (!cur) { perror("calloc"); exit(75); }
+  for (uint32_t u = 0; u < N; u++) if (comp[u] != UINT32_MAX) c_nodes[c_off[comp[u]] + cur[comp[u]]++] = u;
+  free(cur);
+  for (uint32_t c = 0; c < nc; c++) {
+    uint32_t sn = comp_sz[c];
+    const uint32_t *ns = c_nodes + c_off[c];
+    int has_sl = 0;
+    if (sn == 1) {
+      uint32_t u = ns[0];
+      for (uint64_t ei = head[u]; ei < head[u + 1]; ei++) if (E[ei].to == u) { has_sl = 1; break; }
+    }
+    if (sn <= 1 && !has_sl) continue;
+    for (uint32_t i = 0; i < sn; i++) lmap[ns[i]] = (int32_t)i;
+    int64_t num = 0, den = 1;
+    wedge_t *cy = NULL;
+    size_t cl = 0;
+    if (wg_scc_max_ratio(sn, ns, head, E, lmap, use_cost, &num, &den, &cy, &cl)) {
+      int take = !wg_c_has;
+      if (!take) {
+        __int128 lhs = (__int128)num * (__int128)wg_c_den;
+        __int128 rhs = (__int128)wg_c_num * (__int128)den;
+        if (lhs > rhs || (lhs == rhs && cy[0].from < wg_c_start)) take = 1;
+      }
+      if (take) {
+        free(wg_c_steps);
+        wg_c_has = 1;
+        wg_c_num = num;
+        wg_c_den = den;
+        wg_c_steps = cy;
+        wg_c_len = cl;
+        wg_c_start = cy[0].from;
+      } else {
+        free(cy);
+      }
+    }
+    for (uint32_t i = 0; i < sn; i++) lmap[ns[i]] = -1;
+  }
+  if (wg_c_has && wg_cycle_has_lim && (double)wg_c_num / (double)wg_c_den > wg_cycle_lim + 1e-12) wg_c_exc = 1;
+  free(node_ok); free(comp); free(comp_sz); free(lmap); free(c_off); free(c_nodes);
+}
+
+static void wg_run_macro(uint32_t N, uint64_t M, const uint64_t *head, const wedge_t *E) {
+  uint8_t *eint = calloc(M ? M : 1, 1);
+  uint8_t *reach = calloc(N, 1);
+  uint64_t *pe_reach = malloc((size_t)N * sizeof(uint64_t));
+  uint32_t *q = malloc((size_t)N * sizeof(uint32_t));
+  if (!eint || !reach || !pe_reach || !q) { perror("malloc"); exit(75); }
+  for (uint32_t i = 0; i < N; i++) pe_reach[i] = UINT64_MAX;
+  uint32_t qh = 0, qt = 0;
+  for (uint64_t ei = 0; ei < M; ei++) {
+    if (wg_ext_act[E[ei].act_id]) {
+      uint32_t v = E[ei].to;
+      if (!reach[v]) { reach[v] = 1; pe_reach[v] = ei; q[qt++] = v; }
+    } else {
+      eint[ei] = 1;
+    }
+  }
+  while (qh < qt) {
+    uint32_t u = q[qh++];
+    for (uint64_t ei = head[u]; ei < head[u + 1]; ei++) {
+      if (!eint[ei]) continue;
+      uint32_t v = E[ei].to;
+      if (!reach[v]) { reach[v] = 1; pe_reach[v] = ei; q[qt++] = v; }
+    }
+  }
+  uint32_t *comp = malloc((size_t)N * sizeof(uint32_t));
+  uint32_t *comp_sz = calloc(N, sizeof(uint32_t));
+  int32_t *lmap = malloc((size_t)N * sizeof(int32_t));
+  uint32_t *c_off = malloc((size_t)(N + 1) * sizeof(uint32_t));
+  uint32_t *c_nodes = malloc((size_t)N * sizeof(uint32_t));
+  if (!comp || !comp_sz || !lmap || !c_off || !c_nodes) { perror("malloc"); exit(75); }
+  for (uint32_t i = 0; i < N; i++) lmap[i] = -1;
+  uint32_t nc = 0;
+  wg_tarjan(N, head, E, reach, eint, comp, comp_sz, &nc);
+  c_off[0] = 0;
+  for (uint32_t c = 0; c < nc; c++) c_off[c + 1] = c_off[c] + comp_sz[c];
+  uint32_t *cur = calloc(nc ? nc : 1, sizeof(uint32_t));
+  if (!cur) { perror("calloc"); exit(75); }
+  for (uint32_t u = 0; u < N; u++) if (comp[u] != UINT32_MAX) c_nodes[c_off[comp[u]] + cur[comp[u]]++] = u;
+  free(cur);
+
+  for (uint32_t c = 0; c < nc; c++) {
+    uint32_t sn = comp_sz[c];
+    const uint32_t *ns = c_nodes + c_off[c];
+    int has_sl = 0;
+    if (sn == 1) {
+      uint32_t u = ns[0];
+      for (uint64_t ei = head[u]; ei < head[u + 1]; ei++) if (eint[ei] && E[ei].to == u) { has_sl = 1; break; }
+    }
+    if (sn <= 1 && !has_sl) continue;
+    for (uint32_t i = 0; i < sn; i++) lmap[ns[i]] = (int32_t)i;
+    wedge_t *cy = NULL;
+    size_t cl = 0;
+    if (wg_scc_pos_cycle(sn, ns, head, E, eint, lmap, 0, 0, 1, 0, 1, &cy, &cl)) {
+      wg_rotate_cycle(cy, cl);
+      int64_t sw = 0;
+      for (size_t i = 0; i < cl; i++) sw += cy[i].w_m;
+      wedge_t *rev = malloc((size_t)(N + 1) * sizeof(wedge_t));
+      if (!rev) { perror("malloc"); exit(75); }
+      size_t plen = 0;
+      uint32_t x = cy[0].from;
+      while (pe_reach[x] != UINT64_MAX && !wg_ext_act[E[pe_reach[x]].act_id]) {
+        uint64_t ei = pe_reach[x];
+        rev[plen++] = E[ei];
+        x = E[ei].from;
+      }
+      uint64_t ext_e = pe_reach[x];
+      rev[plen++] = E[ext_e];
+      size_t tot_len = plen + cl;
+      wedge_t *steps = malloc(tot_len * sizeof(wedge_t));
+      if (!steps) { perror("malloc"); exit(75); }
+      for (size_t i = 0; i < plen; i++) steps[i] = rev[plen - 1 - i];
+      for (size_t i = 0; i < cl; i++) steps[plen + i] = cy[i];
+      free(rev); free(cy);
+      free(wg_m_steps);
+      wg_m_has = 1;
+      wg_m_unb = 1;
+      wg_m_val = sw;
+      wg_m_start = steps[0].from;
+      wg_m_steps = steps;
+      wg_m_len = tot_len;
+      wg_m_has_cyc = 1;
+      wg_m_cyc_start = plen;
+      if (wg_macro_has_lim) wg_m_exc = 1;
+      for (uint32_t i = 0; i < sn; i++) lmap[ns[i]] = -1;
+      free(eint); free(reach); free(pe_reach); free(q); free(comp); free(comp_sz); free(lmap); free(c_off); free(c_nodes);
+      return;
+    }
+    for (uint32_t i = 0; i < sn; i++) lmap[ns[i]] = -1;
+  }
+
+  int64_t *ibest = calloc(N, sizeof(int64_t));
+  uint64_t *inext = malloc((size_t)N * sizeof(uint64_t));
+  if (!ibest || !inext) { perror("malloc"); exit(75); }
+  for (uint32_t i = 0; i < N; i++) inext[i] = UINT64_MAX;
+  for (uint32_t c = 0; c < nc; c++) {
+    uint32_t sn = comp_sz[c];
+    const uint32_t *ns = c_nodes + c_off[c];
+    for (uint32_t i = 0; i < sn; i++) {
+      uint32_t u = ns[i];
+      for (uint64_t ei = head[u]; ei < head[u + 1]; ei++) {
+        if (!eint[ei]) continue;
+        uint32_t v = E[ei].to;
+        if (comp[v] == c) continue;
+        int64_t cand = (int64_t)E[ei].w_m + ibest[v];
+        if (cand > ibest[u]) { ibest[u] = cand; inext[u] = ei; }
+      }
+    }
+    if (sn > 1) {
+      for (uint32_t r = 0; r < sn - 1; r++) {
+        int chg = 0;
+        for (uint32_t i = 0; i < sn; i++) {
+          uint32_t u = ns[i];
+          for (uint64_t ei = head[u]; ei < head[u + 1]; ei++) {
+            if (!eint[ei]) continue;
+            uint32_t v = E[ei].to;
+            if (comp[v] != c) continue;
+            int64_t cand = (int64_t)E[ei].w_m + ibest[v];
+            if (cand > ibest[u]) { ibest[u] = cand; inext[u] = ei; chg = 1; }
+          }
+        }
+        if (!chg) break;
+      }
+    }
+  }
+
+  uint64_t best_ext = UINT64_MAX;
+  int64_t best_tot = INT64_MIN;
+  for (uint64_t ei = 0; ei < M; ei++) {
+    if (!wg_ext_act[E[ei].act_id]) continue;
+    int64_t tot = (int64_t)E[ei].w_m + ibest[E[ei].to];
+    if (best_ext == UINT64_MAX || tot > best_tot || (tot == best_tot && E[ei].from < E[best_ext].from)) {
+      best_ext = ei;
+      best_tot = tot;
+    }
+  }
+  if (best_ext != UINT64_MAX) {
+    size_t cap = 16, len = 0;
+    wedge_t *steps = malloc(cap * sizeof(wedge_t));
+    if (!steps) { perror("malloc"); exit(75); }
+    steps[len++] = E[best_ext];
+    uint32_t v = E[best_ext].to;
+    while (inext[v] != UINT64_MAX && len <= N) {
+      if (len == cap) { cap *= 2; steps = realloc(steps, cap * sizeof(wedge_t)); if (!steps) { perror("realloc"); exit(75); } }
+      uint64_t ei = inext[v];
+      steps[len++] = E[ei];
+      v = E[ei].to;
+    }
+    wg_m_has = 1;
+    wg_m_val = best_tot;
+    wg_m_start = E[best_ext].from;
+    wg_m_steps = steps;
+    wg_m_len = len;
+    if (wg_macro_has_lim && wg_m_val > wg_macro_lim) wg_m_exc = 1;
+  }
+  free(ibest); free(inext); free(eint); free(reach); free(pe_reach); free(q); free(comp); free(comp_sz); free(lmap); free(c_off); free(c_nodes);
+}
+
+static void wgraph_analyze(void) {
+  uint32_t N = (uint32_t)atomic_load(&nalloc);
+  uint64_t M = 0;
+  for (int t = 0; t < NT; t++) M += welogs[t].n;
+  if (!N || !M) return;
+  uint64_t *head = calloc((size_t)N + 1, sizeof(uint64_t));
+  wedge_t *E = malloc((size_t)M * sizeof(wedge_t));
+  if (!head || !E) { perror("malloc"); exit(75); }
+  for (int t = 0; t < NT; t++) {
+    for (uint64_t i = 0; i < welogs[t].n; i++) head[welogs[t].p[i].from + 1]++;
+  }
+  for (uint32_t i = 0; i < N; i++) head[i + 1] += head[i];
+  uint64_t *cur = malloc((size_t)N * sizeof(uint64_t));
+  if (!cur) { perror("malloc"); exit(75); }
+  memcpy(cur, head, (size_t)N * sizeof(uint64_t));
+  for (int t = 0; t < NT; t++) {
+    for (uint64_t i = 0; i < welogs[t].n; i++) {
+      wedge_t e = welogs[t].p[i];
+      E[cur[e.from]++] = e;
+    }
+    free(welogs[t].p);
+    welogs[t].p = NULL;
+    welogs[t].n = welogs[t].cap = 0;
+  }
+  free(cur);
+  if (wg_burst_k > 0) wg_run_burst(N, head, E);
+  if (wg_cycle_on) wg_run_cycle(N, M, head, E);
+  if (wg_macro_on) wg_run_macro(N, M, head, E);
+  free(head);
+  free(E);
+  if (wg_b_exc && !budget_violated) {
+    budget_violated = 1;
+    snprintf(budget_msg, sizeof budget_msg, "Budget Burst(%s,%d) exceeded: %lld > %lld",
+             tl_spec.amaxnames[wg_burst_m], wg_burst_k, (long long)wg_b_val, (long long)wg_burst_lim);
+  }
+  if (wg_c_exc && !budget_violated) {
+    budget_violated = 1;
+    if (wg_c_unb) {
+      snprintf(budget_msg, sizeof budget_msg, "Budget Cycle(%s/%s) exceeded: UNBOUNDED > %.6g",
+               tl_spec.amaxnames[wg_cycle_m], tl_spec.amaxnames[wg_cycle_cost_m], wg_cycle_lim);
+    } else if (wg_cycle_cost_m >= 0) {
+      snprintf(budget_msg, sizeof budget_msg, "Budget Cycle(%s/%s) exceeded: %.6f > %.6g",
+               tl_spec.amaxnames[wg_cycle_m], tl_spec.amaxnames[wg_cycle_cost_m], (double)wg_c_num / (double)wg_c_den, wg_cycle_lim);
+    } else {
+      snprintf(budget_msg, sizeof budget_msg, "Budget Cycle(%s) exceeded: %.6f > %.6g",
+               tl_spec.amaxnames[wg_cycle_m], (double)wg_c_num / (double)wg_c_den, wg_cycle_lim);
+    }
+  }
+  if (wg_m_exc && !budget_violated) {
+    budget_violated = 1;
+    if (wg_m_unb) {
+      snprintf(budget_msg, sizeof budget_msg, "Budget Macro(%s) exceeded: UNBOUNDED > %lld",
+               tl_spec.amaxnames[wg_macro_m], (long long)wg_macro_lim);
+    } else {
+      snprintf(budget_msg, sizeof budget_msg, "Budget Macro(%s) exceeded: %lld > %lld",
+               tl_spec.amaxnames[wg_macro_m], (long long)wg_m_val, (long long)wg_macro_lim);
+    }
+  }
+}
+
+static void wg_print_chain(uint32_t start_u, const wedge_t *steps, size_t nsteps, int kind, int show_cost, int cyc_at) {
+  uint64_t len = 0;
+  for (int64_t i = (int64_t)start_u; i >= 0; i = parent[i] == 0xFFFFFFFFu ? -1 : (int64_t)parent[i]) len++;
+  int64_t *chain = malloc(sizeof(int64_t) * (len + 1));
+  if (!chain) { perror("malloc"); exit(75); }
+  uint64_t c = 0;
+  for (int64_t i = (int64_t)start_u; i >= 0; i = parent[i] == 0xFFFFFFFFu ? -1 : (int64_t)parent[i]) chain[c++] = i;
+  int k = 1;
+  for (uint64_t i = c; i-- > 0;) { print_packed(k, states + (uint64_t)chain[i] * NW, k == 1); k++; }
+  free(chain);
+  for (size_t i = 0; i < nsteps; i++) {
+    if (cyc_at >= 0 && (size_t)cyc_at == i) printf("Cycle starts at State %d:\n", k - 1);
+    V s[NS ? NS : 1], b[NV ? NV : 1];
+    unpack(states + (uint64_t)steps[i].to * NW, s);
+    if (tl_spec.boxall) tl_spec.boxall(s, b);
+    else if (NV > 0) memcpy(b, s, (size_t)NV * sizeof(V));
+    int64_t w = kind == 0 ? steps[i].w_b : kind == 1 ? steps[i].w_c : steps[i].w_m;
+    char lbl[128];
+    if (show_cost) snprintf(lbl, sizeof lbl, "%s w=%lld c=%d", amx_act_name(steps[i].act_id), (long long)w, steps[i].w_cost);
+    else snprintf(lbl, sizeof lbl, "%s w=%lld", amx_act_name(steps[i].act_id), (long long)w);
+    print_vars_act(k, b, 0, lbl);
+    k++;
+  }
+}
+
+static void wg_json_chain(FILE *f, uint32_t start_u, const wedge_t *steps, size_t nsteps, int *prefix_len_out) {
+  uint64_t len = 0;
+  for (int64_t i = (int64_t)start_u; i >= 0; i = parent[i] == 0xFFFFFFFFu ? -1 : (int64_t)parent[i]) len++;
+  int64_t *chain = malloc(sizeof(int64_t) * (len + 1));
+  if (!chain) { perror("malloc"); exit(75); }
+  uint64_t c = 0;
+  for (int64_t i = (int64_t)start_u; i >= 0; i = parent[i] == 0xFFFFFFFFu ? -1 : (int64_t)parent[i]) chain[c++] = i;
+  if (prefix_len_out) *prefix_len_out = (int)c;
+  fputc('[', f);
+  int k = 1;
+  for (uint64_t i = c; i-- > 0;) {
+    if (k > 1) fputc(',', f);
+    json_packed_obj(f, k, states + (uint64_t)chain[i] * NW, k == 1 ? "Initial predicate" : NULL);
+    k++;
+  }
+  free(chain);
+  for (size_t i = 0; i < nsteps; i++) {
+    fputc(',', f);
+    json_packed_obj(f, k, states + (uint64_t)steps[i].to * NW, amx_act_name(steps[i].act_id));
+    k++;
+  }
+  fputc(']', f);
+}
+
+static void wgraph_print(void) {
+  if (wg_burst_k > 0 && wg_b_has) {
+    printf("Burst max (k=%d) of %s: %lld\n", wg_burst_k, tl_spec.amaxnames[wg_burst_m], (long long)wg_b_val);
+    wg_print_chain(wg_b_start, wg_b_steps, (size_t)wg_burst_k, 0, 0, -1);
+  }
+  if (wg_cycle_on && wg_c_has) {
+    if (wg_c_unb) {
+      printf("Max cycle ratio of %s/%s: UNBOUNDED (zero-cost positive cycle, work=%lld, len=%zu)\n",
+             tl_spec.amaxnames[wg_cycle_m], tl_spec.amaxnames[wg_cycle_cost_m], (long long)wg_c_num, wg_c_len);
+    } else if (wg_cycle_cost_m >= 0) {
+      printf("Max cycle ratio of %s/%s: %lld/%lld (%.6f)\n",
+             tl_spec.amaxnames[wg_cycle_m], tl_spec.amaxnames[wg_cycle_cost_m],
+             (long long)wg_c_num, (long long)wg_c_den, (double)wg_c_num / (double)wg_c_den);
+    } else {
+      printf("Max cycle mean of %s: %lld/%lld (%.6f)\n",
+             tl_spec.amaxnames[wg_cycle_m], (long long)wg_c_num, (long long)wg_c_den, (double)wg_c_num / (double)wg_c_den);
+    }
+    wg_print_chain(wg_c_start, wg_c_steps, wg_c_len, 1, wg_cycle_cost_m >= 0, 0);
+  }
+  if (wg_macro_on && wg_m_has) {
+    if (wg_m_unb) {
+      printf("Macro-step max of %s: UNBOUNDED (positive internal loop, work=%lld, len=%zu)\n",
+             tl_spec.amaxnames[wg_macro_m], (long long)wg_m_val, wg_m_len - wg_m_cyc_start);
+    } else {
+      printf("Macro-step max of %s: %lld (trigger %s, %zu internal steps)\n",
+             tl_spec.amaxnames[wg_macro_m], (long long)wg_m_val, amx_act_name(wg_m_steps[0].act_id), wg_m_len > 0 ? wg_m_len - 1 : 0);
+    }
+    wg_print_chain(wg_m_start, wg_m_steps, wg_m_len, 2, 0, wg_m_has_cyc ? (int)wg_m_cyc_start : -1);
+  }
+}
+
+static void wgraph_write_json(FILE *f) {
+  fputs(",\"graph\":{", f);
+  int gf = 0;
+  if (wg_burst_k > 0) {
+    if (gf++) fputc(',', f);
+    fputs("\"burst\":{\"metric\":", f);
+    json_str(f, tl_spec.amaxnames[wg_burst_m]);
+    fprintf(f, ",\"k\":%d,\"has_value\":%s", wg_burst_k, wg_b_has ? "true" : "false");
+    if (wg_burst_has_lim) fprintf(f, ",\"limit\":%lld", (long long)wg_burst_lim);
+    else fputs(",\"limit\":null", f);
+    fprintf(f, ",\"exceeded\":%s", wg_b_exc ? "true" : "false");
+    if (wg_b_has) {
+      fprintf(f, ",\"max\":%lld,\"steps\":[", (long long)wg_b_val);
+      for (int i = 0; i < wg_burst_k; i++) {
+        if (i) fputc(',', f);
+        fputs("{\"action\":", f); json_str(f, amx_act_name(wg_b_steps[i].act_id));
+        fprintf(f, ",\"weight\":%d}", wg_b_steps[i].w_b);
+      }
+      int pl = 0;
+      fputs("],\"trace\":", f);
+      wg_json_chain(f, wg_b_start, wg_b_steps, (size_t)wg_burst_k, &pl);
+      fprintf(f, ",\"prefix_len\":%d}", pl);
+    } else {
+      fputs(",\"max\":null,\"steps\":[],\"trace\":[]}", f);
+    }
+  }
+  if (wg_cycle_on) {
+    if (gf++) fputc(',', f);
+    fputs("\"cycle\":{\"metric\":", f);
+    json_str(f, tl_spec.amaxnames[wg_cycle_m]);
+    fputs(",\"cost_metric\":", f);
+    if (wg_cycle_cost_m >= 0) json_str(f, tl_spec.amaxnames[wg_cycle_cost_m]);
+    else fputs("null", f);
+    fprintf(f, ",\"has_cycle\":%s,\"unbounded\":%s", wg_c_has ? "true" : "false", wg_c_unb ? "true" : "false");
+    if (wg_cycle_has_lim) fprintf(f, ",\"limit\":%.6f", wg_cycle_lim);
+    else fputs(",\"limit\":null", f);
+    fprintf(f, ",\"exceeded\":%s", wg_c_exc ? "true" : "false");
+    if (wg_c_has) {
+      fprintf(f, ",\"num\":%lld,\"den\":%lld", (long long)wg_c_num, (long long)wg_c_den);
+      if (wg_c_unb) fputs(",\"ratio\":null", f);
+      else fprintf(f, ",\"ratio\":%.6f", (double)wg_c_num / (double)wg_c_den);
+      fputs(",\"cycle_steps\":[", f);
+      for (size_t i = 0; i < wg_c_len; i++) {
+        if (i) fputc(',', f);
+        fputs("{\"action\":", f); json_str(f, amx_act_name(wg_c_steps[i].act_id));
+        fprintf(f, ",\"weight\":%d,\"cost\":%d}", wg_c_steps[i].w_c, wg_cycle_cost_m >= 0 ? wg_c_steps[i].w_cost : 1);
+      }
+      int pl = 0;
+      fputs("],\"trace\":", f);
+      wg_json_chain(f, wg_c_start, wg_c_steps, wg_c_len, &pl);
+      fprintf(f, ",\"cycle_start_state\":%d}", pl);
+    } else {
+      fputs(",\"num\":null,\"den\":null,\"ratio\":null,\"cycle_steps\":[],\"trace\":[]}", f);
+    }
+  }
+  if (wg_macro_on) {
+    if (gf++) fputc(',', f);
+    fputs("\"macro\":{\"metric\":", f);
+    json_str(f, tl_spec.amaxnames[wg_macro_m]);
+    fputs(",\"external_actions\":[", f);
+    int ef = 0;
+    for (int a = 0; a < wg_nact; a++) if (wg_ext_act[a]) { if (ef++) fputc(',', f); json_str(f, amx_act_name(a)); }
+    fprintf(f, "],\"has_value\":%s,\"unbounded\":%s", wg_m_has ? "true" : "false", wg_m_unb ? "true" : "false");
+    if (wg_macro_has_lim) fprintf(f, ",\"limit\":%lld", (long long)wg_macro_lim);
+    else fputs(",\"limit\":null", f);
+    fprintf(f, ",\"exceeded\":%s", wg_m_exc ? "true" : "false");
+    if (wg_m_has) {
+      fprintf(f, ",\"max\":%lld,\"trigger_action\":", (long long)wg_m_val);
+      json_str(f, amx_act_name(wg_m_steps[0].act_id));
+      fprintf(f, ",\"internal_steps\":%zu,\"steps\":[", wg_m_unb ? (wg_m_len - wg_m_cyc_start) : (wg_m_len > 0 ? wg_m_len - 1 : 0));
+      for (size_t i = 0; i < wg_m_len; i++) {
+        if (i) fputc(',', f);
+        fputs("{\"action\":", f); json_str(f, amx_act_name(wg_m_steps[i].act_id));
+        fprintf(f, ",\"external\":%s,\"weight\":%d}", wg_ext_act[wg_m_steps[i].act_id] ? "true" : "false", wg_m_steps[i].w_m);
+      }
+      int pl = 0;
+      fputs("],\"trace\":", f);
+      wg_json_chain(f, wg_m_start, wg_m_steps, wg_m_len, &pl);
+      fprintf(f, ",\"prefix_len\":%d}", pl);
+    } else {
+      fputs(",\"max\":null,\"trigger_action\":null,\"internal_steps\":0,\"steps\":[],\"trace\":[]}", f);
+    }
+  }
+  fputc('}', f);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
   clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -4990,12 +6043,17 @@ int main(void) {
   NMAX = tl_spec.nmax;
   NAMAX = tl_spec.namax;
   parse_max_opts();
+  wgraph_init();
+  if (WGRAPH) {
+    BATCH = 0;
+    CHUNK_IX = 1;
+  }
   const char *dd = getenv("TLAC_DISK");
   if (dd && *dd) {
 #ifdef TLAC_DUMP_DOT
     if (dot_fp) { printf("TLAC_DISK refused: TLAC_DUMP_DOT needs the in-memory state table\n"); fflush(stdout); _exit(4); }
 #endif
-    const char *why = LIVE ? "temporal properties" : NULL;
+    const char *why = LIVE ? "temporal properties" : WGRAPH ? "weighted graph analysis" : NULL;
     if (why) { printf("TLAC_DISK refused: %s need the in-memory state table\n", why); fflush(stdout); _exit(4); }
     const char *dm = getenv("TLAC_DISK_MEM");
     DMEM = (uint64_t)((dm && *dm ? atof(dm) : 4.0) * 1e9);
@@ -5052,7 +6110,15 @@ int main(void) {
   tl_qs();
   in_search = 0;
   bfsdone = 1;
+  if (WGRAPH) {
+    wgraph_analyze();
+    wgraph_print();
+  }
   if (NMAX || NAMAX) max_print();
+  if (budget_violated) {
+    printf("Error: %s\n", budget_msg);
+    finish(12);
+  }
   if (LIVE) live_check();
   printf("Model checking completed. No error has been found.\n");
   finish(0);
