@@ -3472,6 +3472,95 @@ void tl_oprint(FILE *f, V v) { pr(f, v, 1); }
 
 void tl_print_dot(FILE *f, V v) { pr(f, v, 2); }
 
+static void pstr_json(FILE *f, const char *s) {
+  fputc('"', f);
+  for (; *s; s++) {
+    unsigned char c = (unsigned char)*s;
+    if (c == '"' || c == '\\') { fputc('\\', f); fputc(c, f); }
+    else if (c == '\b') fputs("\\b", f);
+    else if (c == '\f') fputs("\\f", f);
+    else if (c == '\n') fputs("\\n", f);
+    else if (c == '\r') fputs("\\r", f);
+    else if (c == '\t') fputs("\\t", f);
+    else if (c < 0x20u) fprintf(f, "\\u%04x", (unsigned)c);
+    else fputc(c, f);
+  }
+  fputc('"', f);
+}
+
+void tl_print_json(FILE *f, V v) {
+  if (v == VNONE) { fputs("null", f); return; }
+  switch (VK(v)) {
+  case K_BOOL: fputs(v == VTRUE ? "true" : "false", f); return;
+  case K_INT: fprintf(f, "%lld", (long long)ival(v)); return;
+  case K_STR: {
+    uint32_t r = v & VIDX;
+    pstr_json(f, r < nstrnames && strnames[r] ? strnames[r] : "?");
+    return;
+  }
+  case K_MV: {
+    uint32_t r = v & VIDX;
+    pstr_json(f, r < nmvnames && mvnames[r] ? mvnames[r] : "?");
+    return;
+  }
+  case K_SET:
+    fputc('[', f);
+    for (uint32_t i = 0; i < VN(v); i++) { if (i) fputc(',', f); tl_print_json(f, VD(v)[i]); }
+    fputc(']', f);
+    return;
+  case K_FCN: {
+#ifdef TLAC_LAZY_FCN
+    if (VLAZYF(v)) {
+      V forced = vp(v)[4 + LZF_HDR];
+      if (forced != VNONE) { tl_print_json(f, forced); return; }
+      V dm = lzf_dom(v);
+      if (can_enum(dm)) { tl_print_json(f, fcn_force(v)); return; }
+      char *buf = NULL; size_t blen = 0;
+      FILE *mf = open_memstream(&buf, &blen);
+      if (mf) { pr(mf, v, 0); fclose(mf); pstr_json(f, buf); free(buf); } else fputs("null", f);
+      return;
+    }
+#endif
+    uint32_t n = VN(v), *k = fkeys(v), *x = fvals(v);
+    if (VSEQ(v) || n == 0) {
+      fputc('[', f);
+      for (uint32_t i = 0; i < n; i++) { if (i) fputc(',', f); tl_print_json(f, x[i]); }
+      fputc(']', f);
+      return;
+    }
+    if (is_rec(v)) {
+      fputc('{', f);
+      for (uint32_t i = 0; i < n; i++) {
+        if (i) fputc(',', f);
+        uint32_t r = k[i] & VIDX;
+        pstr_json(f, r < nstrnames && strnames[r] ? strnames[r] : "?");
+        fputc(':', f);
+        tl_print_json(f, x[i]);
+      }
+      fputc('}', f);
+      return;
+    }
+    fputc('[', f);
+    for (uint32_t i = 0; i < n; i++) {
+      if (i) fputc(',', f);
+      fputc('[', f); tl_print_json(f, k[i]); fputc(',', f); tl_print_json(f, x[i]); fputc(']', f);
+    }
+    fputc(']', f);
+    return;
+  }
+  case K_LAZY: {
+#ifdef TLAC_LAZY_FCN
+    if (VSUB(v) == L_THUNK) { tl_print_json(f, tl_lzt_force(v, 1)); return; }
+#endif
+    if (is_fin(v)) { tl_print_json(f, set_force(v)); return; }
+    char *buf = NULL; size_t blen = 0;
+    FILE *mf = open_memstream(&buf, &blen);
+    if (mf) { pr(mf, v, 0); fclose(mf); pstr_json(f, buf); free(buf); } else fputs("null", f);
+    return;
+  }
+  }
+}
+
 void tl_unassigned(V *s, int nvars) {
   memset(s, 0xFF, (size_t)(2 * nvars) * sizeof(V));
 }

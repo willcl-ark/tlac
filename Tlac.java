@@ -160,18 +160,29 @@ public class Tlac extends TlacLive {
     }
     StringBuilder maxB = new StringBuilder();
     List<String> maxNames = new ArrayList<>();
+    StringBuilder amaxB = new StringBuilder();
+    List<String> amaxNames = new ArrayList<>();
     String mxe = maxSpec;
-    if (mxe != null) for (String nm : mxe.split(",")) {
-      nm = nm.trim();
-      if (nm.isEmpty()) continue;
+    if (mxe != null) for (String tok : mxe.split(",")) {
+      tok = tok.trim();
+      if (tok.isEmpty()) continue;
+      boolean forceAct = false;
+      String nm = tok;
+      if (nm.startsWith("act:")) { forceAct = true; nm = nm.substring(4).trim(); }
       OpDefNode md = rootOp(tool, nm);
-      if (md == null || md.getArity() != 0 || md.getKind() != UserDefinedOpKind || md.getBody() == null || levelOf(md) > 1)
-        throw new Refuse("TLAC_MAX " + nm + " is not a state-level definition without arguments");
-      if (!symInit.isEmpty()) throw new Refuse("SYMMETRY with TLAC_MAX");
+      int lv = md != null && md.getBody() != null ? levelOf(md) : 99;
+      if (md == null || md.getArity() != 0 || md.getKind() != UserDefinedOpKind || md.getBody() == null || lv > 2)
+        throw new Refuse("TLAC_MAX " + nm + " is not a state-level or action-level definition without arguments");
       Ctx c = new Ctx(new Env(null), false, false, null, new ArrayList<>()).knownS0();
-      maxB.append("  TL_SITE(").append(site("maximum " + nm)).append(");\n");
-      maxB.append("  r[").append(maxNames.size()).append("] = ").append(iv(md.getBody(), c)).append(";\n");
-      maxNames.add(nm);
+      if (forceAct || lv == 2) {
+        amaxB.append("  TL_SITE(").append(site("action maximum " + nm)).append(");\n");
+        amaxB.append("  r[").append(amaxNames.size()).append("] = ").append(iv(md.getBody(), c)).append(";\n");
+        amaxNames.add(nm);
+      } else {
+        maxB.append("  TL_SITE(").append(site("maximum " + nm)).append(");\n");
+        maxB.append("  r[").append(maxNames.size()).append("] = ").append(iv(md.getBody(), c)).append(";\n");
+        maxNames.add(nm);
+      }
     }
     StringBuilder actB = new StringBuilder();
     Action[] acts = tool.getImpliedActions();
@@ -191,7 +202,6 @@ public class Tlac extends TlacLive {
       aconsB.append("  TL_SITE(").append(site("action constraint")).append(");\n  if (!(").append(bo(unlabel(e), c)).append(")) return 0;\n");
     }
     boolean cons = consB.length() > 0 || aconsB.length() > 0;
-    if (cons && !maxNames.isEmpty()) throw new Refuse("CONSTRAINT or ACTION_CONSTRAINT with TLAC_MAX");
     StringBuilder ipB = new StringBuilder();
     Action[] ips = tool.getImpliedInits();
     for (int i = 0; i < ips.length; i++) {
@@ -275,6 +285,7 @@ public class Tlac extends TlacLive {
     out.append("static int tl_initprop(V *s0) {\n  V *s1 = NULL; (void)s1;\n").append(ipB).append("  return -1;\n}\n");
     if (cons) out.append("static int tl_cons(V *s0) {\n  V *s1 = NULL; (void)s1;\n").append(consB).append("  return 1;\n}\nstatic int tl_acons(V *s0, V *s1) {\n").append(aconsB).append("  return 1;\n}\n");
     if (!maxNames.isEmpty()) out.append("static void tl_max(V *s0, int64_t *r) {\n  V *s1 = NULL; (void)s1;\n").append(maxB).append("}\n");
+    if (!amaxNames.isEmpty()) out.append("static void tl_amax(V *s0, V *s1, int64_t *r) {\n").append(amaxB).append("}\n");
     if (viewSpec != null) out.append("static V tl_view(V *s0) {\n  V *s1 = NULL; (void)s1;\n").append(viewB).append("}\n");
     out.append(liveDefs);
     out.append("static const char *const tl_varnames[] = {");
@@ -291,6 +302,8 @@ public class Tlac extends TlacLive {
     for (String s : tool.getImpliedInitNames()) out.append(cq(s)).append(", ");
     out.append("NULL};\nstatic const char *const tl_maxnames[] = {");
     for (String s : maxNames) out.append(cq(s)).append(", ");
+    out.append("NULL};\nstatic const char *const tl_amaxnames[] = {");
+    for (String s : amaxNames) out.append(cq(s)).append(", ");
     out.append("NULL};\nstatic const char *const tl_sitenames[] = {");
     for (String s : sites.keySet()) out.append(cq(s)).append(", ");
     out.append("NULL};\nstatic const char *const tl_actopnames[] = {");
@@ -301,6 +314,7 @@ public class Tlac extends TlacLive {
        .append(", tl_consts, tl_init, tl_next, tl_inv, tl_act, tl_initprop, ").append(symInit.isEmpty() ? "0, NULL" : anyTyped ? "1, tl_canon_t" : "1, tl_sym_canon").append(", ")
        .append(layout != null ? layout : nslots + ", " + nslots + ", tl_slotnames_, NULL, NULL, NULL, NULL, tl_inv")
        .append(", ").append(sites.size()).append(", tl_sitenames, ").append(maxNames.size()).append(maxNames.isEmpty() ? ", tl_maxnames, NULL" : ", tl_maxnames, tl_max")
+       .append(", ").append(amaxNames.size()).append(amaxNames.isEmpty() ? ", tl_amaxnames, NULL" : ", tl_amaxnames, tl_amax")
        .append(hasCanonPack ? ", tl_canon_pack" : ", NULL").append(cons ? ", tl_cons, tl_acons" : ", NULL, NULL").append(gOss != null ? ", &tl_gl" : ", NULL")
        .append(hasInvc ? ", tl_invc" : ", NULL").append(tool.getActions().length == 0 ? ", 1" : ", 0")
        .append(", ").append(actOps.size()).append(", tl_actopnames").append(viewSpec != null ? ", tl_view" : ", NULL").append("};\n");

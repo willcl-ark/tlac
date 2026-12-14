@@ -38,6 +38,7 @@ case $CJ in ''|*[!0-9]*) echo "invalid TLAC_CC_JOBS: $CJ" >&2; exit 2 ;; esac
 [ -n "$TLAC_NOFAST" ] && { CF="$CF -DTLAC_NOFAST"; MF="$MF -DTLAC_NOFAST"; }
 [ -n "$TLAC_ASSERT_LAZY" ] && { CF="$CF -DTLAC_ASSERT_LAZY"; MF="$MF -DTLAC_ASSERT_LAZY"; }
 [ -n "$TLAC_ORACLE" ] && { CF="$CF -DTLAC_ORACLE"; MF="$MF -DTLAC_ORACLE"; }
+[ -n "$TLAC_MAX" ] && [ -z "$FUZZ_LIB" ] && { CF="$CF -DTLAC_WORK"; MF="$MF -DTLAC_WORK"; }
 [ -n "$FUZZ_LIB" ] && { CF="$CF -DTLAC_FUZZ${TLAC_FUZZ_CFLAGS:+ $TLAC_FUZZ_CFLAGS}"; MF="$MF -DTLAC_FUZZ${TLAC_FUZZ_CFLAGS:+ $TLAC_FUZZ_CFLAGS}"; }
 mkdir -p "$O/tmp"
 LK=$( (echo "$CC $CCV $CF"; cat "$RT"/*) | sha256sum | cut -c1-16)
@@ -422,7 +423,7 @@ if [ $RC = 4 ]; then
   echo "$C | refused | $(grep -m1 -oE 'refused: .*|TLAC_DISK refused: .*' "$O/$C.out" | head -c 300) | ? | trace 0 states"
   exit 4
 fi
-V=$(grep -m1 -oE "Model checking completed. No error has been found.|Invariant [A-Za-z0-9_]+ is violated|Action property [A-Za-z0-9_]+ is violated|Temporal properties were violated|Deadlock reached|Error: [^.]*|TLAC_DISK: [^;]*" "$O/$C.out")
+V=$(grep -m1 -oE "Model checking completed. No error has been found.|Invariant [A-Za-z0-9_]+ is violated|Action property [A-Za-z0-9_]+ is violated|Temporal properties were violated|Deadlock reached|Budget [A-Za-z0-9_@]+ exceeded[^.\n]*|Error: [^.]*|TLAC_DISK: [^;]*" "$O/$C.out")
 S=$(grep -oE "[0-9,]+ distinct states found" "$O/$C.out" | tail -1)
 T=$(grep -cE "^State [0-9]+:" "$O/$C.out")
 F=$(grep -oE "Finished in [0-9.]+s" "$O/$C.out" | grep -oE "[0-9.]+")

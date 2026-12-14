@@ -71,7 +71,7 @@ extern __thread int tl_fuzz_act_site;
 #define TL_RET(e) (e)
 #define TLBX(e) (e)
 #endif
-#if defined(TLAC_STATS) || defined(TLAC_FUZZ) || defined(TLAC_DUMP_DOT)
+#if defined(TLAC_STATS) || defined(TLAC_FUZZ) || defined(TLAC_DUMP_DOT) || defined(TLAC_WORK)
 extern __thread int tl_act_id;
 #define TL_ACT(id) (tl_act_id = (id))
 #else
@@ -158,6 +158,7 @@ _Noreturn void tl_fail(int code, const char *fmt, ...);
 void tl_print(FILE *f, V v);
 void tl_oprint(FILE *f, V v);
 void tl_print_dot(FILE *f, V v);
+void tl_print_json(FILE *f, V v);
 
 extern V VEMPTY_SET, VEMPTY_SEQ, VBOOL_SET;
 #define VINT_HEAP 0x08000000u
@@ -502,6 +503,9 @@ typedef struct {
   int nmax;
   const char *const *maxnames;
   void (*maxv)(V *s0, int64_t *r);
+  int namax;
+  const char *const *amaxnames;
+  void (*amaxv)(V *s0, V *s1, int64_t *r);
   int (*canon_pack)(const V *s, uint32_t *w);
   int (*cons)(V *s0);
   int (*acons)(V *s0, V *s1);
@@ -537,7 +541,7 @@ static inline uint32_t *tl_fvals(V f) {
 }
 int tl_lpos(V k, const V *u, uint32_t n);
 extern void (*tl_error_hook)(int code, const char *msg, int local);
-enum { PH_NONE, PH_CONST, PH_INIT, PH_NEXT, PH_INV, PH_ACT, PH_LIVE, PH_LIVEINIT, PH_ACONS, PH_INCOMP, PH_CONS, PH_VIEW, PH_INITPROP, PH_MAX };
+enum { PH_NONE, PH_CONST, PH_INIT, PH_NEXT, PH_INV, PH_ACT, PH_LIVE, PH_LIVEINIT, PH_ACONS, PH_INCOMP, PH_CONS, PH_VIEW, PH_INITPROP, PH_MAX, PH_AMAX };
 extern __thread int tl_phase, tl_aid;
 extern __thread uint32_t tl_actseq;
 extern __thread const V *tl_phstate;

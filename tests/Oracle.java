@@ -1,5 +1,6 @@
 import tla2sany.semantic.OpDefNode;
 import tlc2.tool.Action;
+import tlc2.tool.EvalControl;
 import tlc2.tool.INextStateFunctor;
 import tlc2.tool.StateVec;
 import tlc2.tool.TLCState;
@@ -23,6 +24,9 @@ public final class Oracle {
   long[] maxBest;
   boolean[] maxHas;
   int maxChecked;
+  String[] amaxNames;
+  OpDefNode[] amaxOps;
+  int amaxChecked;
   final Map<Long, TLCState> inits = new HashMap<>();
   long states, succs;
   String line;
@@ -326,6 +330,32 @@ public final class Oracle {
             maxNames[i] = f[i + 1];
             maxOps[i] = rootOp(maxNames[i]);
           }
+        }
+        case "AMH" -> {
+          int k = f.length - 1;
+          amaxNames = new String[k];
+          amaxOps = new OpDefNode[k];
+          for (int i = 0; i < k; i++) {
+            amaxNames[i] = f[i + 1];
+            amaxOps[i] = rootOp(amaxNames[i]);
+          }
+        }
+        case "AMX" -> {
+          int k = Integer.parseInt(f[1]);
+          boolean chas = Integer.parseInt(f[2]) != 0;
+          long cval = Long.parseLong(f[3]);
+          if (chas && amaxOps != null && k >= 0 && k < amaxOps.length) {
+            TLCState ws0 = state(f, 4);
+            TLCState ws1 = state(f, 4 + names.length);
+            try {
+              Object v = tool.eval(amaxOps[k].getBody(), Context.Empty, ws0, ws1, EvalControl.Clear);
+              if (!(v instanceof IntValue iv) || iv.val != cval)
+                rc = fail("TLAC_MAX " + amaxNames[k] + " action witness evaluates to " + v + " in TLC, tlac claims " + cval, ws0, "Successor:\n" + ws1);
+            } catch (Throwable t) {
+              rc = fail("TLC raises an error evaluating TLAC_MAX " + amaxNames[k] + " on action witness", ws0, "Successor:\n" + ws1 + err(t));
+            }
+          }
+          if (rc == 0) amaxChecked++;
         }
         case "MS" -> {
           TLCState s = state(f, 1);

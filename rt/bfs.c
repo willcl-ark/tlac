@@ -79,7 +79,25 @@ static int n_untyped;
 #define NONE 0xFFFFFFFFu
 typedef struct { _Atomic uint64_t best; int64_t ref; } max_t;
 static max_t *mx;
-static int NMAX, mxdone;
+static int NMAX, NAMAX, mxdone;
+static int max_topk = 1;
+static const char *max_json_path;
+static int64_t *mx_lim;
+static uint8_t *mx_has_lim;
+static int64_t *amx_lim;
+static uint8_t *amx_has_lim;
+static int64_t *amx_act_lim;
+static uint8_t *amx_act_has_lim;
+typedef struct { int64_t val; int64_t from_ix; int32_t act_id; uint32_t act_seq; uint64_t dlvl; V *to_box; } amx_ent_t;
+typedef struct { _Atomic int64_t min_topk; int n; amx_ent_t *top; } amx_metric_t;
+typedef struct { _Atomic int64_t best_v; int has; amx_ent_t best; } amx_act_best_t;
+typedef struct { uint64_t count; int64_t sum; } amx_act_tstat_t;
+static amx_metric_t *amx;
+static amx_act_best_t *amx_act;
+static amx_act_tstat_t **amx_tstat;
+static int budget_violated;
+static char budget_msg[256];
+static void (*wgraph_json_hook)(FILE *f);
 static volatile sig_atomic_t bfsdone;
 static atomic_int mxlk;
 static FILE *ofp;
@@ -92,7 +110,10 @@ static int DISK, dtl;
 static uint64_t dshow, dqueue;
 static __thread int dimm, dprobe;
 static void dprint_trace(int64_t last, const V *extra);
+static void dprint_trace_act(int64_t last, uint64_t dlvl, const V *extra_box, const char *act);
+static void json_trace_disk(FILE *f, int64_t last, uint64_t dlvl, const V *extra_box, const char *act);
 static void dmax_print(void);
+static void dmax_json(FILE *f);
 static void disk_emit(V *s0, V *s1, int chk);
 static void ddead(void);
 static void dfinish(void);
@@ -119,7 +140,7 @@ static void oracle_check_pack(const V *s, const uint32_t *w);
 static void oracle_check_canon_pack(const V *ps, const uint32_t *w);
 #endif
 
-#if defined(TLAC_STATS) || defined(TLAC_DUMP_DOT)
+#if defined(TLAC_STATS) || defined(TLAC_DUMP_DOT) || defined(TLAC_WORK)
 __thread int tl_act_id = -1;
 #endif
 
@@ -1029,14 +1050,21 @@ static uint64_t queued(void) {
 
 #define PHC(p, st, e) ({ int _sp = tl_phase; const V *_ss = tl_phstate; tl_phase = (p); tl_phstate = (st); int _r = (e); tl_phase = _sp; tl_phstate = _ss; _r; })
 
-static void print_vars(int k, const V *b, int init) {
-  if (k) printf("State %d:%s\n", k, init ? " <Initial predicate>" : "");
+static void print_vars_act(int k, const V *b, int init, const char *act) {
+  if (k) {
+    if (act) printf("State %d: <%s>\n", k, act);
+    else printf("State %d:%s\n", k, init ? " <Initial predicate>" : "");
+  }
   for (int i = 0; i < NV; i++) {
     printf(NV == 1 ? "%s = " : "/\\ %s = ", tl_spec.varnames[i]);
     tl_print(stdout, b[i]);
     printf("\n");
   }
   printf("\n");
+}
+
+static void print_vars(int k, const V *b, int init) {
+  print_vars_act(k, b, init, NULL);
 }
 
 static void print_state(int k, const V *s, int init) {
@@ -1273,6 +1301,11 @@ static void oracle_start(void) {
     for (int i = 0; i < tl_spec.nmax; i++) fprintf(ofp, "\t%s", tl_spec.maxnames[i]);
     fputc('\n', ofp);
   }
+  if (tl_spec.namax > 0) {
+    fputs("AMH", ofp);
+    for (int i = 0; i < tl_spec.namax; i++) fprintf(ofp, "\t%s", tl_spec.amaxnames[i]);
+    fputc('\n', ofp);
+  }
 }
 
 static void oracle_disk_sample(void);
@@ -1301,6 +1334,18 @@ static void oracle_end(void) {
           int32_t mv = (int32_t)((uint32_t)(b >> 32) ^ 0x80000000u);
           fprintf(ofp, "MX\t%d\t1\t%d", k, mv);
           opacked(states + (uint64_t)mx[k].ref * NW);
+          fputc('\n', ofp);
+        }
+      }
+    }
+    if (NAMAX && bfsdone) {
+      for (int k = 0; k < NAMAX; k++) {
+        if (!amx[k].n) fprintf(ofp, "AMX\t%d\t0\t0\n", k);
+        else {
+          const amx_ent_t *e = &amx[k].top[0];
+          fprintf(ofp, "AMX\t%d\t1\t%lld", k, (long long)e->val);
+          opacked(states + (uint64_t)e->from_ix * NW);
+          ovals(e->to_box);
           fputc('\n', ofp);
         }
       }
@@ -1335,6 +1380,20 @@ static void oracle_end(void) {
     fflush(stdout);
     _exit(7);
   }
+}
+
+static void print_trace_act(int64_t last, uint64_t dlvl, const V *extra_box, const char *act) {
+  if (DISK) { dprint_trace_act(last, dlvl, extra_box, act); return; }
+  uint64_t len = 0;
+  for (int64_t i = last; i >= 0; i = parent[i] == 0xFFFFFFFFu ? -1 : (int64_t)parent[i]) len++;
+  int64_t *chain = malloc(sizeof(int64_t) * (len + 1));
+  if (!chain) { perror("malloc"); exit(75); }
+  uint64_t c = 0;
+  for (int64_t i = last; i >= 0; i = parent[i] == 0xFFFFFFFFu ? -1 : (int64_t)parent[i]) chain[c++] = i;
+  int k = 1;
+  for (uint64_t i = c; i-- > 0;) { print_packed(k, states + (uint64_t)chain[i] * NW, k == 1); k++; }
+  if (extra_box) print_vars_act(k, extra_box, 0, act);
+  free(chain);
 }
 
 static void print_trace(int64_t last, const V *extra) {
@@ -1380,25 +1439,448 @@ static void stats_line(void) {
   if (getenv("TLAC_MEMSTATS")) mem_stats();
 }
 
+static _Noreturn void finish(int code);
+static void eflush(int trunc);
+
+static inline int cur_act_id(void) {
+#if defined(TLAC_STATS) || defined(TLAC_DUMP_DOT) || defined(TLAC_WORK)
+  return tl_act_id;
+#else
+  return -1;
+#endif
+}
+
+static inline int amx_nact(void) {
+  return tl_spec.nactops > 0 ? tl_spec.nactops : 1;
+}
+
+static const char *amx_act_name(int aid) {
+  return (tl_spec.actopnames && aid >= 0 && aid < tl_spec.nactops) ? tl_spec.actopnames[aid] : "Next";
+}
+
+static void box_persist(const V *s, V *out) {
+  int sv = tl_transient;
+  tl_transient = 0;
+  if (tl_spec.boxall) tl_spec.boxall(s, out);
+  else if (NV > 0) memcpy(out, s, (size_t)NV * sizeof(V));
+  for (int i = 0; i < NV; i++) out[i] = tl_persist(v_norm(out[i]));
+  tl_transient = sv;
+}
+
+static void json_str(FILE *f, const char *s) {
+  fputc('"', f);
+  for (; *s; s++) {
+    unsigned char c = (unsigned char)*s;
+    if (c == '"' || c == '\\') { fputc('\\', f); fputc(c, f); }
+    else if (c == '\b') fputs("\\b", f);
+    else if (c == '\f') fputs("\\f", f);
+    else if (c == '\n') fputs("\\n", f);
+    else if (c == '\r') fputs("\\r", f);
+    else if (c == '\t') fputs("\\t", f);
+    else if (c < 0x20u) fprintf(f, "\\u%04x", (unsigned)c);
+    else fputc(c, f);
+  }
+  fputc('"', f);
+}
+
+static void json_vars(FILE *f, const V *b) {
+  fputc('{', f);
+  for (int i = 0; i < NV; i++) {
+    if (i) fputc(',', f);
+    json_str(f, tl_spec.varnames[i]);
+    fputc(':', f);
+    tl_print_json(f, b[i]);
+  }
+  fputc('}', f);
+}
+
+static void json_state_obj(FILE *f, int idx, const V *b, const char *act) {
+  fprintf(f, "{\"state\":%d,\"action\":", idx);
+  if (act) json_str(f, act); else fputs("null", f);
+  fputs(",\"vars\":", f);
+  json_vars(f, b);
+  fputc('}', f);
+}
+
+static void json_packed_obj(FILE *f, int idx, const uint32_t *w, const char *act) {
+  V s[NS ? NS : 1], b[NV ? NV : 1];
+  unpack(w, s);
+  if (tl_spec.boxall) tl_spec.boxall(s, b);
+  else if (NV > 0) memcpy(b, s, (size_t)NV * sizeof(V));
+  json_state_obj(f, idx, b, act);
+}
+
+static void json_trace_ram(FILE *f, int64_t last, const V *extra_box, const char *act) {
+  uint64_t len = 0;
+  for (int64_t i = last; i >= 0; i = parent[i] == 0xFFFFFFFFu ? -1 : (int64_t)parent[i]) len++;
+  int64_t *chain = malloc(sizeof(int64_t) * (len + 1));
+  if (!chain) { perror("malloc"); exit(75); }
+  uint64_t c = 0;
+  for (int64_t i = last; i >= 0; i = parent[i] == 0xFFFFFFFFu ? -1 : (int64_t)parent[i]) chain[c++] = i;
+  fputc('[', f);
+  int k = 1;
+  for (uint64_t i = c; i-- > 0;) {
+    if (k > 1) fputc(',', f);
+    json_packed_obj(f, k, states + (uint64_t)chain[i] * NW, k == 1 ? "Initial predicate" : NULL);
+    k++;
+  }
+  if (extra_box) {
+    if (k > 1) fputc(',', f);
+    json_state_obj(f, k, extra_box, act);
+  }
+  fputc(']', f);
+  free(chain);
+}
+
+static void json_trace(FILE *f, int64_t last, uint64_t dlvl, const V *extra_box, const char *act) {
+  if (DISK) json_trace_disk(f, last, dlvl, extra_box, act);
+  else json_trace_ram(f, last, extra_box, act);
+}
+
+static void max_write_json(void) {
+  if (!max_json_path || !*max_json_path) return;
+  FILE *f = fopen(max_json_path, "wb");
+  if (!f) { perror("fopen TLAC_MAX_JSON"); return; }
+  int na = amx_nact();
+  fprintf(f, "{\"complete\":%s,\"distinct_states\":%llu,\"generated_states\":%llu,\"budget_exceeded\":%s",
+          bfsdone ? "true" : "false", (unsigned long long)distinct(), (unsigned long long)total_gen(),
+          budget_violated ? "true" : "false");
+  if (budget_violated) { fputs(",\"budget_error\":", f); json_str(f, budget_msg); }
+  fputs(",\"vars\":[", f);
+  for (int i = 0; i < NV; i++) { if (i) fputc(',', f); json_str(f, tl_spec.varnames[i]); }
+  fputs("],\"actions\":[", f);
+  for (int i = 0; i < tl_spec.nactops; i++) { if (i) fputc(',', f); json_str(f, tl_spec.actopnames[i]); }
+  fputs("],\"state_max\":[", f);
+  if (DISK) {
+    dmax_json(f);
+  } else {
+    for (int k = 0; k < NMAX; k++) {
+      if (k) fputc(',', f);
+      uint64_t b = atomic_load(&mx[k].best);
+      fputs("{\"name\":", f); json_str(f, tl_spec.maxnames[k]);
+      if (mx_has_lim && mx_has_lim[k]) fprintf(f, ",\"limit\":%lld", (long long)mx_lim[k]);
+      else fputs(",\"limit\":null", f);
+      if (!b) {
+        fputs(",\"has_value\":false,\"max\":null,\"exceeded\":false,\"trace\":[]}", f);
+      } else {
+        int64_t mv = (int32_t)((uint32_t)(b >> 32) ^ 0x80000000u);
+        int exc = mx_has_lim && mx_has_lim[k] && mv > mx_lim[k];
+        fprintf(f, ",\"has_value\":true,\"max\":%lld,\"exceeded\":%s,\"trace\":", (long long)mv, exc ? "true" : "false");
+        json_trace_ram(f, mx[k].ref, NULL, NULL);
+        fputc('}', f);
+      }
+    }
+  }
+  fputs("],\"action_max\":[", f);
+  for (int k = 0; k < NAMAX; k++) {
+    if (k) fputc(',', f);
+    amx_metric_t *m = &amx[k];
+    fputs("{\"name\":", f); json_str(f, tl_spec.amaxnames[k]);
+    if (amx_has_lim && amx_has_lim[k]) fprintf(f, ",\"limit\":%lld", (long long)amx_lim[k]);
+    else fputs(",\"limit\":null", f);
+    if (!m->n) {
+      fputs(",\"has_value\":false,\"max\":null,\"action\":null,\"exceeded\":false,\"top_k\":[],\"per_action\":[]}", f);
+      continue;
+    }
+    int exc = amx_has_lim && amx_has_lim[k] && m->top[0].val > amx_lim[k];
+    fprintf(f, ",\"has_value\":true,\"max\":%lld,\"action\":", (long long)m->top[0].val);
+    json_str(f, amx_act_name(m->top[0].act_id));
+    fprintf(f, ",\"exceeded\":%s,\"top_k\":[", exc ? "true" : "false");
+    for (int j = 0; j < m->n; j++) {
+      if (j) fputc(',', f);
+      const amx_ent_t *e = &m->top[j];
+      const char *an = amx_act_name(e->act_id);
+      fprintf(f, "{\"rank\":%d,\"value\":%lld,\"action\":", j + 1, (long long)e->val);
+      json_str(f, an);
+      fputs(",\"trace\":", f);
+      json_trace(f, e->from_ix, e->dlvl, e->to_box, an);
+      fputc('}', f);
+    }
+    fputs("],\"per_action\":[", f);
+    int pf = 0;
+    for (int a = 0; a < na; a++) {
+      uint64_t cnt = 0;
+      int64_t sum = 0;
+      for (int t = 0; t < NT; t++) { cnt += amx_tstat[t][k * na + a].count; sum += amx_tstat[t][k * na + a].sum; }
+      const amx_act_best_t *ab = &amx_act[k * na + a];
+      if (!cnt && !ab->has) continue;
+      if (pf++) fputc(',', f);
+      const char *an = amx_act_name(a);
+      fputs("{\"action\":", f); json_str(f, an);
+      fprintf(f, ",\"count\":%llu,\"sum\":%lld,\"mean\":%.6f", (unsigned long long)cnt, (long long)sum, cnt ? (double)sum / (double)cnt : 0.0);
+      if (amx_act_has_lim && amx_act_has_lim[k * na + a]) fprintf(f, ",\"limit\":%lld", (long long)amx_act_lim[k * na + a]);
+      else fputs(",\"limit\":null", f);
+      if (ab->has) {
+        int aexc = amx_act_has_lim && amx_act_has_lim[k * na + a] && ab->best.val > amx_act_lim[k * na + a];
+        fprintf(f, ",\"max\":%lld,\"exceeded\":%s,\"trace\":", (long long)ab->best.val, aexc ? "true" : "false");
+        json_trace(f, ab->best.from_ix, ab->best.dlvl, ab->best.to_box, an);
+      } else {
+        fputs(",\"max\":null,\"exceeded\":false,\"trace\":[]", f);
+      }
+      fputc('}', f);
+    }
+    fputs("]}", f);
+  }
+  fputc(']', f);
+  if (wgraph_json_hook) wgraph_json_hook(f);
+  fputs("}\n", f);
+  fclose(f);
+}
+
+static int amx_better(const amx_ent_t *a, const amx_ent_t *b) {
+  if (a->val != b->val) return a->val > b->val;
+  if (a->dlvl != b->dlvl) return a->dlvl < b->dlvl;
+  if (a->from_ix != b->from_ix) return a->from_ix < b->from_ix;
+  if (a->act_id != b->act_id) return a->act_id < b->act_id;
+  return a->act_seq < b->act_seq;
+}
+
+static int amx_same(const amx_ent_t *a, const amx_ent_t *b) {
+  if (a->from_ix != b->from_ix || a->dlvl != b->dlvl || a->act_id != b->act_id) return 0;
+  return NV == 0 || memcmp(a->to_box, b->to_box, (size_t)NV * sizeof(V)) == 0;
+}
+
+static void amx_record(int k, int a, int64_t val, int64_t from_ix, uint64_t dlvl, const V *tb) {
+  int na = amx_nact();
+  amx_metric_t *m = &amx[k];
+  amx_act_best_t *ab = &amx_act[k * na + a];
+  amx_ent_t cand = {val, from_ix, a, tl_actseq, dlvl, (V *)tb};
+  int dup = -1;
+  for (int j = 0; j < m->n; j++) {
+    if (amx_same(&m->top[j], &cand)) { dup = j; break; }
+  }
+  if (dup >= 0) {
+    if (amx_better(&cand, &m->top[dup])) {
+      m->top[dup].val = val;
+      m->top[dup].act_seq = cand.act_seq;
+      while (dup > 0 && amx_better(&m->top[dup], &m->top[dup - 1])) {
+        amx_ent_t tmp = m->top[dup];
+        m->top[dup] = m->top[dup - 1];
+        m->top[dup - 1] = tmp;
+        dup--;
+      }
+      atomic_store_explicit(&m->min_topk, m->top[m->n - 1].val, memory_order_relaxed);
+    }
+  } else if (m->n < max_topk || amx_better(&cand, &m->top[m->n - 1])) {
+    V *cp = malloc((size_t)(NV ? NV : 1) * sizeof(V));
+    if (!cp) { perror("malloc"); exit(75); }
+    if (NV > 0) memcpy(cp, tb, (size_t)NV * sizeof(V));
+    if (m->n == max_topk) {
+      free(m->top[m->n - 1].to_box);
+      m->n--;
+    }
+    int pos = m->n++;
+    m->top[pos] = cand;
+    m->top[pos].to_box = cp;
+    while (pos > 0 && amx_better(&m->top[pos], &m->top[pos - 1])) {
+      amx_ent_t tmp = m->top[pos];
+      m->top[pos] = m->top[pos - 1];
+      m->top[pos - 1] = tmp;
+      pos--;
+    }
+    atomic_store_explicit(&m->min_topk, m->top[m->n - 1].val, memory_order_relaxed);
+  }
+  if (!ab->has || amx_better(&cand, &ab->best)) {
+    if (!ab->best.to_box) {
+      ab->best.to_box = malloc((size_t)(NV ? NV : 1) * sizeof(V));
+      if (!ab->best.to_box) { perror("malloc"); exit(75); }
+    }
+    if (NV > 0) memcpy(ab->best.to_box, tb, (size_t)NV * sizeof(V));
+    ab->best.val = val;
+    ab->best.from_ix = from_ix;
+    ab->best.act_id = a;
+    ab->best.act_seq = cand.act_seq;
+    ab->best.dlvl = dlvl;
+    ab->has = 1;
+    atomic_store_explicit(&ab->best_v, val, memory_order_relaxed);
+  }
+}
+
+static _Noreturn void violated_budget_state(int k, int64_t val, int64_t lim, int64_t ix, uint64_t dlvl, const V *extra_box) {
+  tl_err_lock();
+  budget_violated = 1;
+  snprintf(budget_msg, sizeof budget_msg, "Budget %s exceeded: %lld > %lld", tl_spec.maxnames[k], (long long)val, (long long)lim);
+  printf("Error: %s\n", budget_msg);
+  if (extra_box) print_trace_act(ix, dlvl, extra_box, NULL);
+  else print_trace(ix, NULL);
+  max_write_json();
+  mxdone = 1;
+  finish(12);
+}
+
+static _Noreturn void violated_budget_act(int k, int a, int64_t val, int64_t lim, int64_t from_ix, uint64_t dlvl, const V *tb) {
+  eflush(0);
+  lock(&mxlk);
+  amx_record(k, a, val, from_ix, dlvl, tb);
+  unlock(&mxlk);
+  tl_err_lock();
+  budget_violated = 1;
+  const char *an = amx_act_name(a);
+  snprintf(budget_msg, sizeof budget_msg, "Budget %s exceeded: %lld > %lld (action %s)", tl_spec.amaxnames[k], (long long)val, (long long)lim, an);
+  printf("Error: %s\n", budget_msg);
+  print_trace_act(from_ix, dlvl, tb, an);
+  max_write_json();
+  mxdone = 1;
+  finish(12);
+}
+
+static void parse_max_opts(void) {
+  const char *tk = getenv("TLAC_MAX_TOPK");
+  if (tk && *tk) {
+    int v = atoi(tk);
+    if (v < 1) v = 1;
+    if (v > 64) v = 64;
+    max_topk = v;
+  }
+  max_json_path = getenv("TLAC_MAX_JSON");
+  int na = amx_nact();
+  if (NAMAX > 0) {
+    amx = calloc((size_t)NAMAX, sizeof(amx_metric_t));
+    amx_act = calloc((size_t)NAMAX * (size_t)na, sizeof(amx_act_best_t));
+    amx_tstat = calloc((size_t)NT, sizeof(amx_act_tstat_t *));
+    if (!amx || !amx_act || !amx_tstat) { perror("calloc"); exit(75); }
+    for (int k = 0; k < NAMAX; k++) {
+      atomic_init(&amx[k].min_topk, INT64_MIN);
+      amx[k].top = calloc((size_t)max_topk, sizeof(amx_ent_t));
+      if (!amx[k].top) { perror("calloc"); exit(75); }
+    }
+    for (int i = 0; i < NAMAX * na; i++) atomic_init(&amx_act[i].best_v, INT64_MIN);
+    for (int t = 0; t < NT; t++) {
+      amx_tstat[t] = calloc((size_t)NAMAX * (size_t)na, sizeof(amx_act_tstat_t));
+      if (!amx_tstat[t]) { perror("calloc"); exit(75); }
+    }
+  }
+  const char *lim = getenv("TLAC_MAX_LIMIT");
+  if (!lim || !*lim) return;
+  if (NMAX > 0) {
+    mx_lim = calloc((size_t)NMAX, sizeof(int64_t));
+    mx_has_lim = calloc((size_t)NMAX, sizeof(uint8_t));
+  }
+  if (NAMAX > 0) {
+    amx_lim = calloc((size_t)NAMAX, sizeof(int64_t));
+    amx_has_lim = calloc((size_t)NAMAX, sizeof(uint8_t));
+    amx_act_lim = calloc((size_t)NAMAX * (size_t)na, sizeof(int64_t));
+    amx_act_has_lim = calloc((size_t)NAMAX * (size_t)na, sizeof(uint8_t));
+  }
+  char *dup = strdup(lim);
+  if (!dup) { perror("strdup"); exit(75); }
+  char *p = dup;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == ',') p++;
+    if (!*p) break;
+    char *end = strchr(p, ',');
+    if (end) *end = '\0';
+    char *col = strchr(p, ':');
+    if (!col) { fprintf(stderr, "invalid TLAC_MAX_LIMIT entry: %s\n", p); exit(2); }
+    *col = '\0';
+    char *ep = NULL;
+    long long v = strtoll(col + 1, &ep, 10);
+    if (!ep || ep == col + 1 || *ep) { fprintf(stderr, "invalid TLAC_MAX_LIMIT value: %s\n", col + 1); exit(2); }
+    char *at = strchr(p, '@');
+    if (at) {
+      *at = '\0';
+      const char *mn = p, *an = at + 1;
+      int mk = -1, ak = -1;
+      for (int k = 0; k < NAMAX; k++) if (strcmp(tl_spec.amaxnames[k], mn) == 0) { mk = k; break; }
+      for (int a = 0; a < tl_spec.nactops; a++) if (strcmp(tl_spec.actopnames[a], an) == 0) { ak = a; break; }
+      if (mk < 0 || ak < 0) { fprintf(stderr, "unknown TLAC_MAX_LIMIT target: %s@%s\n", mn, an); exit(2); }
+      amx_act_lim[mk * na + ak] = (int64_t)v;
+      amx_act_has_lim[mk * na + ak] = 1;
+    } else {
+      int matched = 0;
+      for (int k = 0; k < NMAX; k++) if (strcmp(tl_spec.maxnames[k], p) == 0) { mx_lim[k] = (int64_t)v; mx_has_lim[k] = 1; matched = 1; }
+      for (int k = 0; k < NAMAX; k++) if (strcmp(tl_spec.amaxnames[k], p) == 0) { amx_lim[k] = (int64_t)v; amx_has_lim[k] = 1; matched = 1; }
+      if (!matched) { fprintf(stderr, "unknown TLAC_MAX_LIMIT metric: %s\n", p); exit(2); }
+    }
+    p = end ? end + 1 : col + strlen(col + 1) + 1;
+  }
+  free(dup);
+}
+
 static void max_eval(const V *s, int64_t ix) {
   int64_t r[NMAX];
   PHC(PH_MAX, s, (tl_spec.maxv((V *)s, r), 0));
   for (int k = 0; k < NMAX; k++) {
     uint64_t p = ((uint64_t)((uint32_t)r[k] ^ 0x80000000u) << 32) | (uint32_t)~(uint64_t)ix;
-    if (p <= atomic_load_explicit(&mx[k].best, memory_order_relaxed)) continue;
-    lock(&mxlk);
     if (p > atomic_load_explicit(&mx[k].best, memory_order_relaxed)) {
-      mx[k].ref = ix;
-      atomic_store_explicit(&mx[k].best, p, memory_order_relaxed);
+      lock(&mxlk);
+      if (p > atomic_load_explicit(&mx[k].best, memory_order_relaxed)) {
+        mx[k].ref = ix;
+        atomic_store_explicit(&mx[k].best, p, memory_order_relaxed);
+      }
+      unlock(&mxlk);
     }
+    if (mx_has_lim && mx_has_lim[k] && r[k] > mx_lim[k]) violated_budget_state(k, r[k], mx_lim[k], ix, 0, NULL);
+  }
+}
+
+static void amax_eval_vals(V *s0, V *ps, int64_t from_ix, uint64_t dlvl, int64_t *r_out) {
+  int64_t r[NAMAX];
+  uint64_t m = TL_MARK();
+  PHC(PH_AMAX, ps, (tl_spec.amaxv(s0, ps, r), 0));
+  TL_REL0(m);
+  if (r_out) memcpy(r_out, r, (size_t)NAMAX * sizeof(int64_t));
+  int na = amx_nact();
+  int aid = cur_act_id();
+  int a = (aid >= 0 && aid < na) ? aid : 0;
+  V tb[NV ? NV : 1];
+  int boxed = 0;
+  for (int k = 0; k < NAMAX; k++) {
+    amx_tstat[tid][k * na + a].count++;
+    amx_tstat[tid][k * na + a].sum += r[k];
+    int glim = amx_has_lim && amx_has_lim[k] && r[k] > amx_lim[k];
+    int alim = amx_act_has_lim && amx_act_has_lim[k * na + a] && r[k] > amx_act_lim[k * na + a];
+    if (glim || alim) {
+      if (!boxed) { box_persist(ps, tb); boxed = 1; }
+      violated_budget_act(k, a, r[k], glim ? amx_lim[k] : amx_act_lim[k * na + a], from_ix, dlvl, tb);
+    }
+    amx_metric_t *mm = &amx[k];
+    amx_act_best_t *ab = &amx_act[k * na + a];
+    int need_top = mm->n < max_topk || r[k] >= atomic_load_explicit(&mm->min_topk, memory_order_relaxed);
+    int need_act = !ab->has || r[k] >= atomic_load_explicit(&ab->best_v, memory_order_relaxed);
+    if (!need_top && !need_act) continue;
+    if (!boxed) { box_persist(ps, tb); boxed = 1; }
+    lock(&mxlk);
+    amx_record(k, a, r[k], from_ix, dlvl, tb);
     unlock(&mxlk);
+  }
+}
+
+static void amax_print_body(void) {
+  int na = amx_nact();
+  for (int k = 0; k < NAMAX; k++) {
+    amx_metric_t *m = &amx[k];
+    if (!m->n) continue;
+    for (int j = 0; j < m->n; j++) {
+      const amx_ent_t *e = &m->top[j];
+      const char *an = amx_act_name(e->act_id);
+      if (j == 0) printf("Maximum of %s: %lld (action %s)%s\n", tl_spec.amaxnames[k], (long long)e->val, an, bfsdone ? "" : " (lower bound)");
+      else printf("Rank %d of %s: %lld (action %s)\n", j + 1, tl_spec.amaxnames[k], (long long)e->val, an);
+      print_trace_act(e->from_ix, e->dlvl, e->to_box, an);
+    }
+    if (tl_spec.nactops > 0) {
+      for (int a = 0; a < na; a++) {
+        uint64_t cnt = 0;
+        int64_t sum = 0;
+        for (int t = 0; t < NT; t++) { cnt += amx_tstat[t][k * na + a].count; sum += amx_tstat[t][k * na + a].sum; }
+        const amx_act_best_t *ab = &amx_act[k * na + a];
+        if (!cnt && !ab->has) continue;
+        printf("Action work %s: %s max=%lld count=%llu mean=%.3f\n", tl_spec.amaxnames[k], amx_act_name(a),
+               (long long)(ab->has ? ab->best.val : 0), (unsigned long long)cnt, cnt ? (double)sum / (double)cnt : 0.0);
+      }
+    }
   }
 }
 
 static void max_print(void) {
   if (mxdone) return;
   mxdone = 1;
-  if (DISK) { dmax_print(); return; }
+  if (DISK) {
+    dmax_print();
+    if (NAMAX) { lock(&mxlk); amax_print_body(); unlock(&mxlk); }
+    max_write_json();
+    return;
+  }
   lock(&mxlk);
   for (int k = 0; k < NMAX; k++) {
     uint64_t b = atomic_load(&mx[k].best);
@@ -1406,7 +1888,9 @@ static void max_print(void) {
     printf("Maximum of %s: %d%s\n", tl_spec.maxnames[k], (int32_t)((uint32_t)(b >> 32) ^ 0x80000000u), bfsdone ? "" : " (lower bound)");
     print_trace(mx[k].ref, NULL);
   }
+  if (NAMAX) amax_print_body();
   unlock(&mxlk);
+  max_write_json();
 }
 
 static _Noreturn void finish(int code) {
@@ -1416,7 +1900,7 @@ static _Noreturn void finish(int code) {
 #endif
   if (code != 143) oracle_end();
   else if (opid > 0) kill(opid, SIGKILL);
-  if (NMAX) max_print();
+  if (NMAX || NAMAX) max_print();
   stats_line();
 #ifdef TLAC_COUNT
   tl_cnt_report(distinct());
@@ -1669,7 +2153,7 @@ static _Noreturn void handle_error(int code, const char *msg, int local, int is_
   int inv_tr = 0;
   if (in_search && !is_so && tl_phase == PH_INV && tl_phstate)
     inv_tr = ((uint64_t)head_ix == trunc_ix && vact == trunc_act) || (!BATCH && !DISK && act_trunc((int64_t)head_ix, tl_phstate));
-  int c_show_tr = in_search && !is_so && tl_phase != PH_LIVE && tl_phase != PH_ACONS && tl_phase != PH_CONS && tl_phase != PH_VIEW && tl_phase != PH_MAX;
+  int c_show_tr = in_search && !is_so && tl_phase != PH_LIVE && tl_phase != PH_ACONS && tl_phase != PH_CONS && tl_phase != PH_VIEW && tl_phase != PH_MAX && tl_phase != PH_AMAX;
   int c_show_s1 = c_show_tr && tl_phstate && (tl_phase == PH_INCOMP || (tl_phase == PH_INV && !inv_tr) || (tl_phase == PH_ACT && !act_tr));
   int timed_out = 0;
   const char *nr = getenv("TLAC_NO_REPLAY");
@@ -1684,6 +2168,11 @@ static _Noreturn void handle_error(int code, const char *msg, int local, int is_
       if (tl_phase == PH_MAX && NMAX > 0) {
         fputc('M', rf);
         for (int i = 0; i < NMAX; i++) fprintf(rf, "\t%s", tl_spec.maxnames[i]);
+        fputc('\n', rf);
+      }
+      if (tl_phase == PH_AMAX && NAMAX > 0) {
+        fputs("AM", rf);
+        for (int i = 0; i < NAMAX; i++) fprintf(rf, "\t%s", tl_spec.amaxnames[i]);
         fputc('\n', rf);
       }
       void (*sv_nh)(int) = tl_nested_hook;
@@ -1711,7 +2200,7 @@ static _Noreturn void handle_error(int code, const char *msg, int local, int is_
 #endif
       }
       if (in_search && !is_so && tl_phstate &&
-          (tl_phase == PH_INV || tl_phase == PH_ACT || tl_phase == PH_ACONS || tl_phase == PH_CONS || tl_phase == PH_VIEW)) {
+          (tl_phase == PH_INV || tl_phase == PH_ACT || tl_phase == PH_ACONS || tl_phase == PH_CONS || tl_phase == PH_VIEW || tl_phase == PH_AMAX)) {
         if (!setjmp(ser_jb)) { fputc('1', rf); fslots(rf, tl_phstate); fputc('\n', rf); }
 #ifdef TLAC_LAZY_FCN
         else { tl_keep_lazy = 0; tl_no_cache = 0; }
@@ -2193,11 +2682,12 @@ static inline void tl_emit_impl(V *s0, V *s1, int chk) {
 #if defined(TLAC_STATS) || defined(TLAC_DUMP_DOT)
   int use_rflt = 0;
 #else
-  int use_rflt = rflt_on;
+  int use_rflt = NAMAX ? 0 : rflt_on;
 #endif
   int pr = persist_and_pack(s1, psb, &ps, w, 1, use_rflt);
   if (!pr) outside(s1, 0, 0);
   if (pr < 0) goto dup;
+  if (__builtin_expect(NAMAX, 0)) amax_eval_vals(s0, ps, (int64_t)head_ix, 0, NULL);
 #ifdef TLAC_STATS
   if (!tl_spec.view) act_stats_record(tl_act_id, w, shash(w));
 #endif
@@ -3620,6 +4110,11 @@ static void dmax_eval(V *st, uint64_t lvl, uint64_t g, const uint8_t *w) {
       memcpy(m->w, w, DWS);
     }
     unlock(&dmxlk);
+    if (mx_has_lim && mx_has_lim[k] && r[k] > mx_lim[k]) {
+      V tb[NV ? NV : 1];
+      box_persist(st, tb);
+      violated_budget_state(k, r[k], mx_lim[k], lvl ? (int64_t)(g >> 24) : -1, lvl ? lvl - 1 : 0, tb);
+    }
   }
 }
 
@@ -3935,6 +4430,74 @@ static void dprint_trace(int64_t last, const V *extra) {
   for (int l = 0; l <= dtl; l++) print_packed(l + 1, ws + (size_t)l * DW, l == 0);
   if (extra) print_state(dtl + 2, extra, 0);
   free(ws);
+}
+
+static void dprint_trace_act(int64_t last, uint64_t dlvl, const V *extra_box, const char *act) {
+  if (last < 0) {
+    if (extra_box) print_vars_act(1, extra_box, 1, act);
+    return;
+  }
+  int tl = (int)dlvl;
+  uint32_t *ws = dalloc((size_t)(tl + 1) * DWS);
+  uint64_t pos = (uint64_t)last, rb[(RS + 7) / 8];
+  for (int l = tl; l >= 0; l--) {
+    dread(flfd[l], rb, RS, pos * RS);
+    memcpy(ws + (size_t)l * DW, (const uint8_t *)rb + DWO, DWS);
+    pos = dgen((const uint8_t *)rb) >> 24;
+  }
+  for (int l = 0; l <= tl; l++) print_packed(l + 1, ws + (size_t)l * DW, l == 0);
+  if (extra_box) print_vars_act(tl + 2, extra_box, 0, act);
+  free(ws);
+}
+
+static void json_trace_disk(FILE *f, int64_t last, uint64_t dlvl, const V *extra_box, const char *act) {
+  fputc('[', f);
+  if (last < 0) {
+    if (extra_box) json_state_obj(f, 1, extra_box, act ? act : "Initial predicate");
+    fputc(']', f);
+    return;
+  }
+  int tl = (int)dlvl;
+  uint32_t *ws = dalloc((size_t)(tl + 1) * DWS);
+  uint64_t pos = (uint64_t)last, rb[(RS + 7) / 8];
+  for (int l = tl; l >= 0; l--) {
+    dread(flfd[l], rb, RS, pos * RS);
+    memcpy(ws + (size_t)l * DW, (const uint8_t *)rb + DWO, DWS);
+    pos = dgen((const uint8_t *)rb) >> 24;
+  }
+  for (int l = 0; l <= tl; l++) {
+    if (l) fputc(',', f);
+    json_packed_obj(f, l + 1, ws + (size_t)l * DW, l == 0 ? "Initial predicate" : NULL);
+  }
+  if (extra_box) {
+    fputc(',', f);
+    json_state_obj(f, tl + 2, extra_box, act);
+  }
+  fputc(']', f);
+  free(ws);
+}
+
+static void dmax_json(FILE *f) {
+  for (int k = 0; k < NMAX; k++) {
+    if (k) fputc(',', f);
+    dmx_t *m = &dmx[k];
+    fputs("{\"name\":", f); json_str(f, tl_spec.maxnames[k]);
+    if (mx_has_lim && mx_has_lim[k]) fprintf(f, ",\"limit\":%lld", (long long)mx_lim[k]);
+    else fputs(",\"limit\":null", f);
+    if (!m->set) {
+      fputs(",\"has_value\":false,\"max\":null,\"exceeded\":false,\"trace\":[]}", f);
+      continue;
+    }
+    int64_t mv = atomic_load(&m->v);
+    int exc = mx_has_lim && mx_has_lim[k] && mv > mx_lim[k];
+    fprintf(f, ",\"has_value\":true,\"max\":%lld,\"exceeded\":%s,\"trace\":", (long long)mv, exc ? "true" : "false");
+    V st[NS ? NS : 1], tb[NV ? NV : 1];
+    unpack(m->w, st);
+    box_persist(st, tb);
+    if (!m->lvl) json_trace_disk(f, -1, 0, tb, "Initial predicate");
+    else json_trace_disk(f, (int64_t)(m->gen >> 24), m->lvl - 1, tb, NULL);
+    fputc('}', f);
+  }
 }
 
 static void dmax_print(void) {
@@ -4279,6 +4842,7 @@ static void disk_emit(V *s0, V *s1, int chk) {
     demit = 0;
     return;
   }
+  if (__builtin_expect(NAMAX, 0) && !dprobe) amax_eval_vals(s0, ps, (int64_t)head_ix, (uint64_t)dL, NULL);
   if (!dimm && !(rflt_on && rflt_hit(w, shash(w)))) {
     if (dbn >= dblim) dspill();
     uint8_t *r = dbuf + dbn * RS;
@@ -4319,6 +4883,20 @@ static void oracle_disk_sample(void) {
       else {
         fprintf(ofp, "MX\t%d\t1\t%lld", k, (long long)atomic_load(&m->v));
         opacked(m->w);
+        fputc('\n', ofp);
+      }
+    }
+  }
+  if (NAMAX && bfsdone) {
+    uint64_t rbuf[(RS + 7) / 8];
+    for (int k = 0; k < NAMAX; k++) {
+      if (!amx[k].n) fprintf(ofp, "AMX\t%d\t0\t0\n", k);
+      else {
+        const amx_ent_t *e = &amx[k].top[0];
+        dread(flfd[e->dlvl], rbuf, RS, (uint64_t)e->from_ix * RS);
+        fprintf(ofp, "AMX\t%d\t1\t%lld", k, (long long)e->val);
+        opacked((const uint32_t *)((const uint8_t *)rbuf + DWO));
+        ovals(e->to_box);
         fputc('\n', ofp);
       }
     }
@@ -4410,6 +4988,8 @@ int main(void) {
     elogs = calloc((size_t)NT, sizeof(elog_t));
   }
   NMAX = tl_spec.nmax;
+  NAMAX = tl_spec.namax;
+  parse_max_opts();
   const char *dd = getenv("TLAC_DISK");
   if (dd && *dd) {
 #ifdef TLAC_DUMP_DOT
@@ -4451,7 +5031,7 @@ int main(void) {
   lvl_chunk = calc_chunk(lvl_hi - lvl_lo);
   atomic_store(&next_ix, 0);
   pthread_barrier_init(&bar, NULL, (unsigned)NT);
-  if (NMAX || ddir || getenv("TLAC_MEMSTATS")) { signal(SIGTERM, on_term); signal(SIGINT, on_term); }
+  if (NMAX || NAMAX || ddir || getenv("TLAC_MEMSTATS")) { signal(SIGTERM, on_term); signal(SIGINT, on_term); }
   pthread_t *th = calloc((size_t)NT, sizeof(pthread_t));
   if (ddir) {
     dinit();
@@ -4459,7 +5039,7 @@ int main(void) {
     dworker((void *)(intptr_t)0);
     for (int i = 1; i < NT; i++) pthread_join(th[i], NULL);
     bfsdone = 1;
-    if (NMAX) max_print();
+    if (NMAX || NAMAX) max_print();
     printf("Model checking completed. No error has been found.\n");
     finish(0);
   }
@@ -4472,7 +5052,7 @@ int main(void) {
   tl_qs();
   in_search = 0;
   bfsdone = 1;
-  if (NMAX) max_print();
+  if (NMAX || NAMAX) max_print();
   if (LIVE) live_check();
   printf("Model checking completed. No error has been found.\n");
   finish(0);
