@@ -92,17 +92,18 @@ def classify_series(ns, vals, unbounded_flags):
     f_lin = fit_ols(xs, ys, lambda x: [1.0, x])
     f_nlog = fit_ols(xs, ys, lambda x: [1.0, x * math.log2(max(1.0, x))])
     f_exp = fit_ols(xs, ys, lambda x: [1.0, 2.0 ** min(x, 60.0)])
-    f_quad = fit_ols(xs, ys, lambda x: [1.0, x, x * x]) if m >= 3 else None
-    f_cubic = fit_ols(xs, ys, lambda x: [1.0, x, x * x, x * x * x]) if m >= 4 else None
+    f_quad = fit_ols(xs, ys, lambda x: [1.0, x, x * x]) if m >= 4 else None
+    f_cubic = fit_ols(xs, ys, lambda x: [1.0, x, x * x, x * x * x]) if m >= 5 else None
+    convex = m >= 3 and ((ys[-1] - ys[-2]) / max(1e-9, xs[-1] - xs[-2]) > (ys[1] - ys[0]) / max(1e-9, xs[1] - xs[0]) + 1e-9)
 
     cands2 = []
     if f_log and f_log[0][1] > 1e-9:
         cands2.append(("O(log N)", f_log))
     if f_lin and f_lin[0][1] > 1e-9:
         cands2.append(("O(N)", f_lin))
-    if f_nlog and f_nlog[0][1] > 1e-9:
+    if f_nlog and f_nlog[0][1] > 1e-9 and convex:
         cands2.append(("O(N log N)", f_nlog))
-    if f_exp and f_exp[0][1] > 1e-9:
+    if f_exp and f_exp[0][1] > 1e-9 and convex:
         cands2.append(("O(2^N)", f_exp))
 
     best_name, best_fit = ("O(1)", f_const)
@@ -112,15 +113,15 @@ def classify_series(ns, vals, unbounded_flags):
         if f_lin and f_lin[0][1] > 1e-9 and f_lin[2] <= 1e-6:
             best_name, best_fit = "O(N)", f_lin
 
-    if f_quad and f_quad[0][2] > 1e-9:
+    if f_quad and convex and f_quad[0][2] > 1e-9:
         if best_fit[2] > 1e-4 and (f_quad[2] < 0.25 * best_fit[2] or f_quad[2] < 1e-6):
             best_name, best_fit = "O(N^2)", f_quad
 
-    if f_cubic and f_cubic[0][3] > 1e-9:
+    if f_cubic and convex and f_cubic[0][3] > 1e-9:
         if best_fit[2] > 1e-4 and (f_cubic[2] < 0.25 * best_fit[2] or f_cubic[2] < 1e-6):
             best_name, best_fit = "O(N^3)", f_cubic
 
-    if f_exp and f_exp[0][1] > 1e-9 and m >= 4 and f_exp[2] < best_fit[2] * 0.25:
+    if f_exp and convex and f_exp[0][1] > 1e-9 and m >= 4 and f_exp[2] < best_fit[2] * 0.25:
         best_name, best_fit = "O(2^N)", f_exp
 
     return {
