@@ -113,6 +113,10 @@ static V stage_val(V v) {
   if (off < cur_ta_end) return v;
   uint32_t *e = tl_ta + off;
   if (e[3] == FUZZ_PERS) return e[2];
+#ifdef TLAC_LAZY_FCN
+  if (e[0] & F_LAZY) return stage_val(fcn_force(v));
+  if ((e[0] & 0xffu) == K_LAZY && ((e[0] >> 16) & 0xffu) == L_THUNK) return stage_val(tl_lzt_force(v, 1));
+#endif
   uint32_t w0 = e[0], kind = w0 & 0xffu, n = e[1];
   uint32_t pl = fuzz_plen(w0, n);
   uint64_t words = (4u + (uint64_t)pl + 3u) & ~3ull;
@@ -120,13 +124,17 @@ static V stage_val(V v) {
   step_ta_need(dst_off + words);
   step_ta_top = dst_off + words;
   uint32_t *d = step_ta + dst_off;
+#ifdef TLAC_LAZY_FCN
+  d[0] = w0 & ~F_HAS_LAZY;
+#else
   d[0] = w0;
+#endif
   d[1] = n;
   d[2] = 0;
   d[3] = 0;
   if (kind == K_SET || kind == K_FCN || kind == K_LAZY) {
     for (uint32_t i = 0; i < pl; i++) {
-      V child = stage_val(e[4 + i]);
+      V child = stage_val(tl_ta[off + 4 + i]);
       d = step_ta + dst_off;
       d[4 + i] = child;
     }
@@ -252,7 +260,7 @@ void tl_emit_init(V *s0) {
   for (int i = 0; i < ns; i++) {
     V x = s0[i];
     if (tl_spec.typed && tl_spec.typed[i]) {
-      dst[i] = (x == VOOT) ? x : tl_persist(x);
+      dst[i] = x;
       dst[ns + i] = (x == VOOT) ? tl_persist(s0[ns + i]) : VNONE;
     } else {
       dst[i] = tl_persist(x);
@@ -329,7 +337,7 @@ static void fuzz_emit_impl(V *s0, V *s1, int chk) {
   for (int i = 0; i < ns; i++) {
     V x = s1[i];
     if (tl_spec.typed && tl_spec.typed[i]) {
-      dst[i] = stage_val(x);
+      dst[i] = x;
       dst[ns + i] = (x == VOOT) ? stage_val(s1[ns + i]) : VNONE;
     } else {
       dst[i] = stage_val(x);
@@ -465,12 +473,12 @@ int tlac_fuzz_enumerate_next(void) {
   }
   in_guard = 0;
   if (rc != 0) {
-    tl_ta_top = cur_ta_end;
+    TL_REL0(cur_ta_end);
     succ_ta_end = cur_ta_end;
     succ_n = 0;
     return rc;
   }
-  tl_ta_top = cur_ta_end;
+  TL_REL0(cur_ta_end);
   if (step_ta_top > 0) {
     if (cur_ta_end + step_ta_top > FUZZ_TA_LIMIT) {
       fail_trip(TLAC_ERR_RUNTIME, -1, NULL, 75);
@@ -508,9 +516,7 @@ int tlac_fuzz_select_next(size_t idx) {
   for (int i = 0; i < ns; i++) {
     if (tl_spec.typed && tl_spec.typed[i]) {
       if (cur_slots[i] == VOOT) roots_buf[nr++] = &cur_slots[ns + i];
-      else if ((cur_slots[i] & VT) && cur_slots[i] != VNONE) roots_buf[nr++] = &cur_slots[i];
       if (prev_slots[i] == VOOT) roots_buf[nr++] = &prev_slots[ns + i];
-      else if ((prev_slots[i] & VT) && prev_slots[i] != VNONE) roots_buf[nr++] = &prev_slots[i];
     } else {
       roots_buf[nr++] = &cur_slots[i];
       roots_buf[nr++] = &prev_slots[i];
@@ -896,7 +902,7 @@ static int bfs_encode_state(const V *s, uint32_t *out, int use_pack) {
   for (int i = 0; i < ns; i++) {
     V x = s[i];
     if (tl_spec.typed && tl_spec.typed[i]) {
-      out[i] = (x == VOOT) ? x : tl_persist(x);
+      out[i] = x;
       out[ns + i] = (x == VOOT) ? tl_persist(s[ns + i]) : VNONE;
     } else {
       out[i] = tl_persist(x);
